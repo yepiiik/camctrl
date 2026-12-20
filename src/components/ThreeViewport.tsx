@@ -1,12 +1,20 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import {
+  animateDemoScene,
+  buildDemoScene,
+  countMeshes,
+  disposeObject3D,
+  parseGltfFiles,
+  setupStudioEnvironment,
+} from '../lib/sceneUtils.ts';
 import {
   DEFAULT_FOCAL_LENGTH_MM,
   DEFAULT_SMOOTHING,
   clampFocalLengthMm,
   clampSmoothing,
   computeSmoothingAlpha,
+  type HostCameraPacket,
   type PosePacket,
 } from '../shared/protocol.ts';
 
@@ -33,176 +41,14 @@ export interface ThreeViewportHandle {
 interface ThreeViewportProps {
   onSceneReady?: (info: SceneInfo) => void;
   onError?: (message: string) => void;
-}
-
-function disposeObject3D(root: THREE.Object3D): void {
-  root.traverse((obj) => {
-    if (obj instanceof THREE.Mesh) {
-      obj.geometry.dispose();
-      if (Array.isArray(obj.material)) {
-        for (const mat of obj.material) {
-          mat.dispose();
-        }
-      } else {
-        obj.material.dispose();
-      }
-    }
-  });
-}
-
-function countMeshes(root: THREE.Object3D): number {
-  let count = 0;
-  root.traverse((obj) => {
-    if (obj instanceof THREE.Mesh) count += 1;
-  });
-  return count;
-}
-
-function buildDemoScene(): THREE.Group {
-  const group = new THREE.Group();
-  group.name = 'Spatial Demo Studio';
-
-  // Ground plane
-  const floorGeo = new THREE.CircleGeometry(28, 64);
-  const floorMat = new THREE.MeshStandardMaterial({
-    color: 0x151c2c,
-    roughness: 0.85,
-    metalness: 0.1,
-  });
-  const floor = new THREE.Mesh(floorGeo, floorMat);
-  floor.rotation.x = -Math.PI / 2;
-  floor.receiveShadow = true;
-  group.add(floor);
-
-  const grid = new THREE.GridHelper(48, 48, 0x3b82f6, 0x25324a);
-  grid.position.y = 0.01;
-  group.add(grid);
-
-  // Central architectural pedestal + floating torus knot
-  const pedestalGeo = new THREE.CylinderGeometry(1.5, 1.85, 0.7, 32);
-  const pedestalMat = new THREE.MeshStandardMaterial({
-    color: 0x273248,
-    roughness: 0.45,
-    metalness: 0.35,
-  });
-  const pedestal = new THREE.Mesh(pedestalGeo, pedestalMat);
-  pedestal.position.y = 0.35;
-  group.add(pedestal);
-
-  const ringGeo = new THREE.TorusGeometry(1.15, 0.06, 16, 64);
-  const ringMat = new THREE.MeshStandardMaterial({
-    color: 0x38bdf8,
-    emissive: 0x0c4a6e,
-    emissiveIntensity: 0.7,
-    roughness: 0.2,
-    metalness: 0.8,
-  });
-  const ring = new THREE.Mesh(ringGeo, ringMat);
-  ring.position.y = 2.0;
-  ring.name = 'hero-ring';
-  group.add(ring);
-
-  const knotGeo = new THREE.TorusKnotGeometry(0.62, 0.19, 128, 24);
-  const knotMat = new THREE.MeshStandardMaterial({
-    color: 0xf4f7fb,
-    roughness: 0.22,
-    metalness: 0.65,
-  });
-  const knot = new THREE.Mesh(knotGeo, knotMat);
-  knot.position.y = 2.0;
-  knot.name = 'hero-knot';
-  group.add(knot);
-
-  // Compass landmark pillars (N/E/S/W) for intuitive spatial orientation
-  const landmarks: Array<{
-    pos: [number, number];
-    color: number;
-    label: string;
-  }> = [
-    { pos: [0, -10], color: 0x38bdf8, label: 'north' }, // North (-Z)
-    { pos: [10, 0], color: 0xf59e0b, label: 'east' }, // East (+X)
-    { pos: [0, 10], color: 0xf43f5e, label: 'south' }, // South (+Z)
-    { pos: [-10, 0], color: 0x10b981, label: 'west' }, // West (-X)
-  ];
-
-  for (const lm of landmarks) {
-    const baseMat = new THREE.MeshStandardMaterial({
-      color: 0x1e293b,
-      roughness: 0.55,
-      metalness: 0.25,
-    });
-    const accentMat = new THREE.MeshStandardMaterial({
-      color: lm.color,
-      emissive: lm.color,
-      emissiveIntensity: 0.45,
-      roughness: 0.25,
-      metalness: 0.5,
-    });
-
-    const column = new THREE.Mesh(new THREE.BoxGeometry(0.8, 4.2, 0.8), baseMat);
-    column.position.set(lm.pos[0], 2.1, lm.pos[1]);
-    group.add(column);
-
-    const beacon = new THREE.Mesh(new THREE.OctahedronGeometry(0.55, 0), accentMat);
-    beacon.position.set(lm.pos[0], 5.1, lm.pos[1]);
-    beacon.name = `beacon-${lm.label}`;
-    group.add(beacon);
-
-    // Subtle stepping block for depth parallax
-    const block = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.9, 1.6), baseMat);
-    block.position.set(lm.pos[0] * 0.55, 0.45, lm.pos[1] * 0.55);
-    group.add(block);
-  }
-
-  // Surrounding sculptural arches
-  const archMat = new THREE.MeshStandardMaterial({
-    color: 0x334155,
-    roughness: 0.5,
-    metalness: 0.35,
-  });
-  for (let i = 0; i < 8; i++) {
-    const angle = (i / 8) * Math.PI * 2 + Math.PI / 8;
-    const radius = 14.5;
-    const height = 2.6 + (i % 3) * 1.4;
-    const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.6, height, 0.6), archMat);
-    pillar.position.set(Math.cos(angle) * radius, height / 2, Math.sin(angle) * radius);
-    pillar.rotation.y = -angle;
-    group.add(pillar);
-
-    const cap = new THREE.Mesh(
-      new THREE.BoxGeometry(1.1, 0.25, 1.1),
-      new THREE.MeshStandardMaterial({
-        color: i % 2 === 0 ? 0x60a5fa : 0xa78bfa,
-        roughness: 0.35,
-        metalness: 0.4,
-      })
-    );
-    cap.position.set(Math.cos(angle) * radius, height + 0.125, Math.sin(angle) * radius);
-    cap.rotation.y = -angle;
-    group.add(cap);
-  }
-
-  // Reference scale cubes (1m, 0.5m) near center
-  const cubeA = new THREE.Mesh(
-    new THREE.BoxGeometry(1, 1, 1),
-    new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.4, metalness: 0.2 })
-  );
-  cubeA.position.set(2.8, 0.5, -2.5);
-  group.add(cubeA);
-
-  const cubeB = new THREE.Mesh(
-    new THREE.BoxGeometry(0.5, 0.5, 0.5),
-    new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.3, metalness: 0.5 })
-  );
-  cubeB.position.set(-2.5, 0.25, -2.1);
-  group.add(cubeB);
-
-  return group;
+  onCameraFrame?: (packet: HostCameraPacket) => void;
 }
 
 export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>(
-  function ThreeViewport({ onSceneReady, onError }, ref) {
+  function ThreeViewport({ onSceneReady, onError, onCameraFrame }, ref) {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const onCameraFrameRef = useRef(onCameraFrame);
+    onCameraFrameRef.current = onCameraFrame;
 
     const stateRef = useRef<{
       scene: THREE.Scene;
@@ -227,6 +73,8 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
       remoteMove: THREE.Vector3;
       remoteQuat: THREE.Quaternion | null;
       remotePos: THREE.Vector3 | null;
+      remoteTouchYaw: number;
+      remoteTouchPitch: number;
       remoteLastTs: number;
       calibYaw: number | null;
       calibPos: THREE.Vector3 | null;
@@ -303,49 +151,13 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
 
     useImperativeHandle(ref, () => ({
       async loadGltfFiles(files: FileList | File[]): Promise<SceneInfo> {
-        const list = Array.from(files);
-        const mainFile = list.find((f) => /\.(glb|gltf)$/i.test(f.name));
-        if (!mainFile) {
-          const msg = 'No .glb or .gltf file found in selection.';
-          onError?.(msg);
-          throw new Error(msg);
-        }
-
-        const urlMap = new Map<string, string>();
-        const blobUrls: string[] = [];
-
-        for (const file of list) {
-          const blobUrl = URL.createObjectURL(file);
-          blobUrls.push(blobUrl);
-          urlMap.set(file.name, blobUrl);
-          urlMap.set(file.name.toLowerCase(), blobUrl);
-        }
-
-        const manager = new THREE.LoadingManager();
-        manager.setURLModifier((url) => {
-          if (url.startsWith('blob:') || url.startsWith('data:')) {
-            return url;
-          }
-          const clean = decodeURIComponent(url.split('?')[0].split('/').pop() ?? url);
-          return urlMap.get(clean) ?? urlMap.get(clean.toLowerCase()) ?? url;
-        });
-
-        const loader = new GLTFLoader(manager);
-        const mainUrl = urlMap.get(mainFile.name)!;
-
         try {
-          const gltf = await loader.loadAsync(mainUrl);
-          return loadSceneRoot(gltf.scene, mainFile.name, false);
+          const { root, mainName } = await parseGltfFiles(files);
+          return loadSceneRoot(root, mainName, false);
         } catch (err) {
-          const msg = `Failed to load "${mainFile.name}": ${err instanceof Error ? err.message : String(err)}`;
-          onError?.(msg);
+          const msg = err instanceof Error ? err.message : String(err);
+          onError?.(msg.includes('No .glb') ? msg : `Failed to load scene: ${msg}`);
           throw err;
-        } finally {
-          window.setTimeout(() => {
-            for (const url of blobUrls) {
-              URL.revokeObjectURL(url);
-            }
-          }, 1500);
         }
       },
 
@@ -359,6 +171,8 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
 
         s.remoteLastTs = performance.now();
         s.remoteMove.set(packet.moveInput[0], packet.moveInput[1], packet.moveInput[2]);
+        s.remoteTouchYaw = packet.touchLook?.[0] ?? 0;
+        s.remoteTouchPitch = packet.touchLook?.[1] ?? 0;
 
         if (packet.quaternion) {
           if (!s.remoteQuat) s.remoteQuat = new THREE.Quaternion();
@@ -401,6 +215,8 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
         } else {
           s.calibPos = null;
         }
+        s.remoteTouchYaw = 0;
+        s.remoteTouchPitch = 0;
       },
 
       resetCamera(): void {
@@ -420,6 +236,8 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
         } else {
           s.calibPos = null;
         }
+        s.remoteTouchYaw = 0;
+        s.remoteTouchPitch = 0;
         s.snapNextFrame = true;
       },
 
@@ -462,25 +280,9 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
       renderer.toneMappingExposure = 1.05;
 
       const scene = new THREE.Scene();
-      scene.background = new THREE.Color(0x0b1120);
-      scene.fog = new THREE.Fog(0x0b1120, 26, 78);
+      setupStudioEnvironment(scene);
 
       const camera = new THREE.PerspectiveCamera(65, 1, 0.05, 400);
-
-      // Studio lighting
-      const hemi = new THREE.HemisphereLight(0xcbe0ff, 0x1e293b, 1.15);
-      scene.add(hemi);
-
-      const ambient = new THREE.AmbientLight(0xffffff, 0.35);
-      scene.add(ambient);
-
-      const keyLight = new THREE.DirectionalLight(0xffffff, 1.7);
-      keyLight.position.set(12, 18, 10);
-      scene.add(keyLight);
-
-      const rimLight = new THREE.DirectionalLight(0x60a5fa, 0.75);
-      rimLight.position.set(-14, 10, -12);
-      scene.add(rimLight);
 
       stateRef.current = {
         scene,
@@ -504,6 +306,8 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
         remoteMove: new THREE.Vector3(),
         remoteQuat: null,
         remotePos: null,
+        remoteTouchYaw: 0,
+        remoteTouchPitch: 0,
         remoteLastTs: 0,
         calibYaw: null,
         calibPos: null,
@@ -540,44 +344,101 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
       const onKeyUp = (e: KeyboardEvent) => {
         stateRef.current?.keys.delete(e.code);
       };
+      // Mouse drag / multi-touch gestures (1-finger look, 2-finger pinch dolly + pan)
+      const activePointers = new Map<number, { x: number; y: number }>();
+      let prevPinchDist = 0;
+      let prevMidX = 0;
+      let prevMidY = 0;
+      const gestureForward = new THREE.Vector3();
+      const gestureRight = new THREE.Vector3();
+      const gestureUp = new THREE.Vector3();
+
+      const syncTwoFingerBaseline = () => {
+        const pts = Array.from(activePointers.values());
+        if (pts.length < 2) return;
+        const [p1, p2] = pts;
+        prevPinchDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        prevMidX = (p1.x + p2.x) * 0.5;
+        prevMidY = (p1.y + p2.y) * 0.5;
+      };
+
       const onBlur = () => {
         stateRef.current?.keys.clear();
+        activePointers.clear();
       };
       window.addEventListener('keydown', onKeyDown);
       window.addEventListener('keyup', onKeyUp);
       window.addEventListener('blur', onBlur);
 
-      // Mouse drag look + wheel dolly
-      let dragging = false;
-      let lastX = 0;
-      let lastY = 0;
-
       const onPointerDown = (e: PointerEvent) => {
-        dragging = true;
-        lastX = e.clientX;
-        lastY = e.clientY;
-        canvas.setPointerCapture(e.pointerId);
+        activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        try {
+          canvas.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        if (activePointers.size >= 2) {
+          syncTwoFingerBaseline();
+        }
       };
       const onPointerMove = (e: PointerEvent) => {
-        if (!dragging || !stateRef.current) return;
-        const dx = e.clientX - lastX;
-        const dy = e.clientY - lastY;
-        lastX = e.clientX;
-        lastY = e.clientY;
-        const fovScale = THREE.MathUtils.clamp(stateRef.current.camera.fov / 50, 0.15, 1.4);
-        stateRef.current.baseYaw -= dx * 0.0045 * fovScale;
-        stateRef.current.basePitch = THREE.MathUtils.clamp(
-          stateRef.current.basePitch - dy * 0.0045 * fovScale,
-          -1.45,
-          1.45
-        );
+        const pt = activePointers.get(e.pointerId);
+        const s = stateRef.current;
+        if (!pt || !s) return;
+
+        if (activePointers.size === 1) {
+          const dx = e.clientX - pt.x;
+          const dy = e.clientY - pt.y;
+          pt.x = e.clientX;
+          pt.y = e.clientY;
+          const fovScale = THREE.MathUtils.clamp(s.camera.fov / 50, 0.15, 1.4);
+          s.baseYaw -= dx * 0.0045 * fovScale;
+          s.basePitch = THREE.MathUtils.clamp(
+            s.basePitch - dy * 0.0045 * fovScale,
+            -1.45,
+            1.45
+          );
+          return;
+        }
+
+        pt.x = e.clientX;
+        pt.y = e.clientY;
+        const entries = Array.from(activePointers.entries());
+        const [id1, p1] = entries[0];
+        const [id2, p2] = entries[1];
+        if (e.pointerId !== id1 && e.pointerId !== id2) return;
+
+        const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        const midX = (p1.x + p2.x) * 0.5;
+        const midY = (p1.y + p2.y) * 0.5;
+
+        const deltaDist = dist - prevPinchDist;
+        const dMidX = midX - prevMidX;
+        const dMidY = midY - prevMidY;
+
+        // 2-finger pinch dolly
+        gestureForward.set(0, 0, -1).applyQuaternion(s.camera.quaternion).normalize();
+        s.basePos.addScaledVector(gestureForward, deltaDist * s.moveSpeed * 0.005);
+
+        // 2-finger pan (strafe / elevate)
+        gestureRight.set(1, 0, 0).applyQuaternion(s.camera.quaternion).normalize();
+        gestureUp.set(0, 1, 0).applyQuaternion(s.camera.quaternion).normalize();
+        s.basePos.addScaledVector(gestureRight, -dMidX * s.moveSpeed * 0.0025);
+        s.basePos.addScaledVector(gestureUp, dMidY * s.moveSpeed * 0.0025);
+
+        prevPinchDist = dist;
+        prevMidX = midX;
+        prevMidY = midY;
       };
       const onPointerUp = (e: PointerEvent) => {
-        dragging = false;
+        activePointers.delete(e.pointerId);
         try {
           canvas.releasePointerCapture(e.pointerId);
         } catch {
           // ignore
+        }
+        if (activePointers.size >= 2) {
+          syncTwoFingerBaseline();
         }
       };
 
@@ -595,6 +456,7 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
       canvas.addEventListener('pointermove', onPointerMove);
       canvas.addEventListener('pointerup', onPointerUp);
       canvas.addEventListener('pointercancel', onPointerUp);
+      canvas.addEventListener('lostpointercapture', onPointerUp);
       canvas.addEventListener('wheel', onWheel, { passive: false });
 
       // Animation loop
@@ -603,6 +465,8 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
       const rightVec = new THREE.Vector3();
       const moveDelta = new THREE.Vector3();
       const yawQuat = new THREE.Quaternion();
+      const pitchQuat = new THREE.Quaternion();
+      const xVec = new THREE.Vector3(1, 0, 0);
       const baseEuler = new THREE.Euler(0, 0, 0, 'YXZ');
       const offsetPos = new THREE.Vector3();
       const targetQuat = new THREE.Quaternion();
@@ -610,6 +474,7 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
 
       let rafId = 0;
       let prevTime = performance.now();
+      let lastEmitTs = 0;
 
       const animate = (now: number) => {
         rafId = window.requestAnimationFrame(animate);
@@ -619,20 +484,9 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
         const dt = Math.min((now - prevTime) / 1000, 0.1);
         prevTime = now;
 
-        // Subtle demo animation
+        // Subtle demo animation (wall-clock phase synced with Navigator)
         if (s.isDemo && s.activeRoot) {
-          const t = now * 0.001;
-          const knot = s.activeRoot.getObjectByName('hero-knot');
-          if (knot) {
-            knot.rotation.y = t * 0.45;
-            knot.rotation.x = t * 0.25;
-            knot.position.y = 2.0 + Math.sin(t * 1.4) * 0.12;
-          }
-          const ring = s.activeRoot.getObjectByName('hero-ring');
-          if (ring) {
-            ring.rotation.x = Math.PI / 2 + Math.sin(t * 0.6) * 0.22;
-            ring.rotation.z = t * 0.3;
-          }
+          animateDemoScene(s.activeRoot);
         }
 
         // Local look rates (from on-screen buttons)
@@ -644,15 +498,25 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
           1.45
         );
 
-        // Compute orientation (remote spatial quaternion composed with baseYaw, or local Euler)
+        // Compute orientation (remote spatial quaternion + touch offset composed with baseYaw/basePitch)
         const remoteFresh = now - s.remoteLastTs < 1200;
-        const yawOffset = s.calibYaw !== null ? s.baseYaw - s.calibYaw : s.baseYaw;
+        const totalYaw = s.baseYaw + (remoteFresh ? s.remoteTouchYaw : 0);
+        const yawOffset = s.calibYaw !== null ? totalYaw - s.calibYaw : totalYaw;
 
         if (remoteFresh && s.remoteQuat) {
           yawQuat.setFromAxisAngle(upVec, yawOffset);
           targetQuat.copy(yawQuat).multiply(s.remoteQuat);
+          if (s.remoteTouchPitch !== 0) {
+            pitchQuat.setFromAxisAngle(xVec, s.remoteTouchPitch);
+            targetQuat.multiply(pitchQuat);
+          }
         } else {
-          baseEuler.set(s.basePitch, s.baseYaw, 0, 'YXZ');
+          const totalPitch = THREE.MathUtils.clamp(
+            s.basePitch + (remoteFresh ? s.remoteTouchPitch : 0),
+            -1.45,
+            1.45
+          );
+          baseEuler.set(totalPitch, totalYaw, 0, 'YXZ');
           targetQuat.setFromEuler(baseEuler);
         }
 
@@ -678,7 +542,7 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
           forwardVec.set(0, 0, -1).applyQuaternion(targetQuat);
           forwardVec.y = 0;
           if (forwardVec.lengthSq() < 1e-5) {
-            forwardVec.set(-Math.sin(s.baseYaw), 0, -Math.cos(s.baseYaw));
+            forwardVec.set(-Math.sin(totalYaw), 0, -Math.cos(totalYaw));
           } else {
             forwardVec.normalize();
           }
@@ -707,7 +571,8 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
         }
 
         // Frame-rate-independent exponential damping across position & rotation
-        if (s.snapNextFrame || s.smoothing <= 0) {
+        const didSnap = s.snapNextFrame;
+        if (didSnap || s.smoothing <= 0) {
           camera.position.copy(targetPos);
           camera.quaternion.copy(targetQuat);
           s.snapNextFrame = false;
@@ -715,6 +580,25 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
           const alpha = computeSmoothingAlpha(s.smoothing, dt);
           camera.position.lerp(targetPos, alpha);
           camera.quaternion.slerp(targetQuat, alpha);
+        }
+
+        if (onCameraFrameRef.current && (didSnap || now - lastEmitTs >= 24)) {
+          lastEmitTs = now;
+          onCameraFrameRef.current({
+            type: 'host-camera',
+            ts: Date.now(),
+            position: [camera.position.x, camera.position.y, camera.position.z],
+            quaternion: [
+              camera.quaternion.x,
+              camera.quaternion.y,
+              camera.quaternion.z,
+              camera.quaternion.w,
+            ],
+            near: camera.near,
+            far: camera.far,
+            focalLengthMm: s.focalLengthMm,
+            snap: didSnap,
+          });
         }
 
         renderer.render(scene, camera);
@@ -732,6 +616,7 @@ export const ThreeViewport = forwardRef<ThreeViewportHandle, ThreeViewportProps>
         canvas.removeEventListener('pointermove', onPointerMove);
         canvas.removeEventListener('pointerup', onPointerUp);
         canvas.removeEventListener('pointercancel', onPointerUp);
+        canvas.removeEventListener('lostpointercapture', onPointerUp);
         canvas.removeEventListener('wheel', onWheel);
         if (stateRef.current?.activeRoot) {
           disposeObject3D(stateRef.current.activeRoot);

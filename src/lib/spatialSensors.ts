@@ -591,32 +591,32 @@ export class SpatialSensorManager {
     const abs = this.entries.find((e) => e.id === 'absolute-orientation-sensor');
 
     if (this.activeMode === 'webxr-6dof') {
-      return 'Active: 6DoF Position + Orientation via WebXR (immersive-ar, local space).';
+      return 'AR control active: 6DoF Position + Orientation via WebXR (immersive-ar, local space).';
     }
     if (this.activeMode === 'device-orientation-3dof') {
       if (this.orientationDataSeen) {
         const motionNote = motion?.status === 'active' ? ' + DeviceMotion telemetry' : '';
-        return `Active: 3DoF Orientation via DeviceOrientation API${motionNote} + touch translation.`;
+        return `Gyroscope control active: 3DoF Orientation via DeviceOrientation API${motionNote} + touch movement.`;
       }
-      return 'Listening for 3DoF DeviceOrientation gyroscope data...';
+      return 'Gyroscope control: listening for DeviceOrientation samples...';
     }
     if (this.activeMode === 'sensor-quaternion-3dof') {
-      return 'Active: 3DoF Orientation via AbsoluteOrientationSensor + touch translation.';
+      return 'Gyroscope control active: 3DoF Orientation via AbsoluteOrientationSensor + touch movement.';
     }
 
     if (!window.isSecureContext) {
-      return 'Touch controls only — HTTPS required to unlock spatial/motion sensor APIs.';
+      return 'Touch control only — HTTPS required to unlock AR & gyroscope APIs.';
     }
     if (webxr?.status === 'available') {
-      return 'Ready: 6DoF WebXR and 3DoF orientation APIs detected. Tap Start below.';
+      return 'Ready: AR control (WebXR 6DoF) and Gyroscope control available.';
     }
     if (orient?.status === 'permission-required' || orient?.status === 'available') {
-      return 'Ready: 3DoF DeviceOrientation available (6DoF WebXR unsupported on this browser).';
+      return 'Ready: Gyroscope control available (AR control unsupported on this browser).';
     }
     if (abs?.status === 'available') {
-      return 'Ready: AbsoluteOrientationSensor available for 3DoF orientation.';
+      return 'Ready: Gyroscope control available via AbsoluteOrientationSensor.';
     }
-    return 'Touch controls only — no built-in 6DoF/3DoF spatial hardware sensors accessible.';
+    return 'Touch control only — no built-in AR or gyroscope hardware sensors accessible.';
   }
 
   private emitReport(): CapabilityReport {

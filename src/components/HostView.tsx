@@ -6,6 +6,7 @@ import {
   type ThreeViewportHandle,
 } from './ThreeViewport.tsx';
 import { PeerSession, type PeerSessionStatus } from '../lib/webrtc.ts';
+import { uint8ToBase64 } from '../lib/sceneUtils.ts';
 import {
   DEFAULT_FOCAL_LENGTH_MM,
   DEFAULT_SMOOTHING,
@@ -14,6 +15,7 @@ import {
   MAX_SMOOTHING,
   MIN_FOCAL_LENGTH_MM,
   MIN_SMOOTHING,
+  SCENE_CHUNK_BYTES,
   SMOOTHING_PRESETS,
   clampFocalLengthMm,
   clampSmoothing,
@@ -41,13 +43,12 @@ function getInitialRoomId(): string {
 function formatModeLabel(mode: TrackingMode): string {
   switch (mode) {
     case 'webxr-6dof':
-      return '6DoF WebXR';
+      return 'AR control';
     case 'device-orientation-3dof':
-      return '3DoF Gyro';
     case 'sensor-quaternion-3dof':
-      return '3DoF Sensor';
+      return 'Gyroscope control';
     case 'touch-only':
-      return 'Touch Controls';
+      return 'Touch control';
     default:
       return 'Waiting';
   }
@@ -91,6 +92,16 @@ export function HostView() {
   const sessionRef = useRef<PeerSession | null>(null);
   const focalLengthRef = useRef<number>(DEFAULT_FOCAL_LENGTH_MM);
   const smoothingRef = useRef<number>(DEFAULT_SMOOTHING);
+  const activeSceneRef = useRef<{
+    sceneId: string;
+    name: string;
+    files: File[] | null;
+  }>({
+    sceneId: 'demo',
+    name: 'Spatial Demo Studio',
+    files: null,
+  });
+  const transferTokenRef = useRef(0);
 
   const [roomId] = useState<string>(getInitialRoomId);
   const [sceneInfo, setSceneInfo] = useState<SceneInfo>({
@@ -104,7 +115,8 @@ export function HostView() {
   const [positionScale, setPositionScale] = useState(2.5);
   const [focalLengthMm, setFocalLengthMm] = useState<number>(DEFAULT_FOCAL_LENGTH_MM);
   const [smoothing, setSmoothing] = useState<number>(DEFAULT_SMOOTHING);
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelOpen, setPanelOpen] = useState<boolean>(() => window.innerWidth > 820);
+  const [hudVisible, setHudVisible] = useState<boolean>(true);
 
   const [networkInfo, setNetworkInfo] = useState<NetworkInfoResponse | null>(null);
   const [hostAddress, setHostAddress] = useState<string>(() => window.location.hostname);
@@ -178,6 +190,81 @@ export function HostView() {
     };
   }, [pairingUrl]);
 
+  const streamSceneToNavigator = useCallback(async (navigatorSceneId: string | null) => {
+    const session = sessionRef.current;
+    const cur = activeSceneRef.current;
+    if (!session || !session.getStatus().controlReady) return;
+    if (navigatorSceneId !== null && navigatorSceneId === cur.sceneId) return;
+
+    const token = ++transferTokenRef.current;
+
+    if (!cur.files || cur.files.length === 0) {
+      session.sendControl({ type: 'scene-demo', sceneId: cur.sceneId });
+      return;
+    }
+
+    const buffers: Array<{ name: string; mime: string; bytes: Uint8Array }> = [];
+    let totalChunks = 0;
+    for (const file of cur.files) {
+      const arr = new Uint8Array(await file.arrayBuffer());
+      if (transferTokenRef.current !== token) return;
+      buffers.push({
+        name: file.name,
+        mime: file.type || 'application/octet-stream',
+        bytes: arr,
+      });
+      totalChunks += Math.max(1, Math.ceil(arr.length / SCENE_CHUNK_BYTES));
+    }
+
+    const transferId = `tx-${Date.now()}-${token}`;
+    session.sendControl({
+      type: 'scene-start',
+      sceneId: cur.sceneId,
+      transferId,
+      sceneName: cur.name,
+      files: buffers.map((b) => ({
+        name: b.name,
+        mime: b.mime,
+        size: b.bytes.length,
+      })),
+      totalChunks,
+    });
+
+    for (let fileIndex = 0; fileIndex < buffers.length; fileIndex++) {
+      const { bytes } = buffers[fileIndex];
+      const chunkCount = Math.max(1, Math.ceil(bytes.length / SCENE_CHUNK_BYTES));
+      for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++) {
+        if (transferTokenRef.current !== token || !session.getStatus().controlReady) {
+          return;
+        }
+        while (session.getControlBufferedAmount() > 262144) {
+          if (transferTokenRef.current !== token || !session.getStatus().controlReady) {
+            return;
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 12));
+        }
+        const start = chunkIndex * SCENE_CHUNK_BYTES;
+        const slice = bytes.subarray(start, Math.min(start + SCENE_CHUNK_BYTES, bytes.length));
+        session.sendControl({
+          type: 'scene-chunk',
+          transferId,
+          fileIndex,
+          chunkIndex,
+          dataBase64: uint8ToBase64(slice),
+        });
+      }
+    }
+
+    if (transferTokenRef.current === token && session.getStatus().controlReady) {
+      session.sendControl({
+        type: 'scene-complete',
+        sceneId: cur.sceneId,
+        transferId,
+        sceneName: cur.name,
+      });
+    }
+  }, []);
+
   // Connect WebRTC PeerSession as host
   useEffect(() => {
     let wasControlReady = false;
@@ -227,6 +314,8 @@ export function HostView() {
           smoothingRef.current = clamped;
           setSmoothing(clamped);
           viewportRef.current?.setSmoothing(clamped);
+        } else if (packet.type === 'request-scene') {
+          void streamSceneToNavigator(packet.currentSceneId);
         } else if (packet.type === 'recenter') {
           viewportRef.current?.recenterRemote();
         } else if (packet.type === 'ping') {
@@ -270,15 +359,25 @@ export function HostView() {
     });
   }, []);
 
-  const handleLoadFiles = useCallback(async (files: FileList | File[]) => {
-    if (!files || files.length === 0) return;
-    setLoadError(null);
-    try {
-      await viewportRef.current?.loadGltfFiles(files);
-    } catch {
-      // Error surfaced via onError callback
-    }
-  }, []);
+  const handleLoadFiles = useCallback(
+    async (files: FileList | File[]) => {
+      if (!files || files.length === 0) return;
+      const fileArr = Array.from(files);
+      setLoadError(null);
+      try {
+        const info = await viewportRef.current?.loadGltfFiles(fileArr);
+        activeSceneRef.current = {
+          sceneId: `scene-${Date.now()}`,
+          name: info?.name ?? 'Custom Scene',
+          files: fileArr,
+        };
+        void streamSceneToNavigator(null);
+      } catch {
+        // Error surfaced via onError callback
+      }
+    },
+    [streamSceneToNavigator]
+  );
 
   const handleCopyUrl = useCallback(() => {
     void navigator.clipboard.writeText(pairingUrl).then(() => {
@@ -307,6 +406,19 @@ export function HostView() {
 
   const interfaces: NetworkInterfaceInfo[] = networkInfo?.interfaces ?? [];
   const rtcConnected = rtcStatus.dataReady;
+  const canNativeShare = typeof navigator.share === 'function';
+
+  const handleShareUrl = useCallback(() => {
+    if (typeof navigator.share !== 'function') return;
+    void navigator
+      .share({
+        title: `CameraControl Navigator (#${roomId})`,
+        url: pairingUrl,
+      })
+      .catch(() => {
+        // User cancelled or share failed
+      });
+  }, [pairingUrl, roomId]);
 
   return (
     <div
@@ -333,6 +445,9 @@ export function HostView() {
           setLoadError(null);
         }}
         onError={(msg) => setLoadError(msg)}
+        onCameraFrame={(pkt) => {
+          sessionRef.current?.sendHostCamera(pkt);
+        }}
       />
 
       {isDragging && (
@@ -341,10 +456,23 @@ export function HostView() {
         </div>
       )}
 
-      {/* Top Left Scene Toolbar */}
+      {/* Top Scene Toolbar */}
       <header className="hud-topbar">
         <div className="brand-block">
-          <span className="brand-title">CameraControl Host</span>
+          <div className="brand-title-row">
+            <span
+              className={`host-status-dot ${
+                rtcConnected ? 'ok' : rtcStatus.signalingState === 'connected' ? 'warn' : 'idle'
+              }`}
+              title={
+                rtcConnected
+                  ? `Connected (${rtcStatus.transportMode})`
+                  : `Signaling: ${rtcStatus.signalingState}`
+              }
+            />
+            <span className="brand-title">CameraControl Host</span>
+            <span className="host-room-chip">#{roomId}</span>
+          </div>
           <span className="scene-meta">
             {sceneInfo.name} · {sceneInfo.dimensions} · {sceneInfo.meshCount} meshes
           </span>
@@ -354,7 +482,7 @@ export function HostView() {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".glb,.gltf,.bin,image/*"
+            accept=".glb,.gltf,.bin,model/gltf-binary,model/gltf+json,application/octet-stream,image/*"
             multiple
             hidden
             onChange={(e) => {
@@ -375,17 +503,33 @@ export function HostView() {
             <button
               type="button"
               className="ui-btn"
-              onClick={() => viewportRef.current?.loadDemoScene()}
+              onClick={() => {
+                viewportRef.current?.loadDemoScene();
+                activeSceneRef.current = {
+                  sceneId: 'demo',
+                  name: 'Spatial Demo Studio',
+                  files: null,
+                };
+                void streamSceneToNavigator(null);
+              }}
             >
               Demo Scene
             </button>
           )}
           <button
             type="button"
+            className={`ui-btn ${hudVisible ? '' : 'muted-btn'}`}
+            onClick={() => setHudVisible((v) => !v)}
+            title="Toggle on-screen controls"
+          >
+            {hudVisible ? 'Hide HUD' : 'Show HUD'}
+          </button>
+          <button
+            type="button"
             className="ui-btn"
             onClick={() => setPanelOpen((v) => !v)}
           >
-            {panelOpen ? 'Hide Pairing' : 'Pair Phone'}
+            {panelOpen ? 'Close Panel' : 'Pair & Lens'}
           </button>
         </div>
       </header>
@@ -399,10 +543,22 @@ export function HostView() {
         </div>
       )}
 
-      {/* Right Collapsible Pairing & Telemetry Panel */}
+      {/* Right Sidebar (Desktop) / Scrollable Bottom Sheet (Mobile & Tablet) */}
       {panelOpen && (
-        <aside className="pairing-panel">
-          <div className="panel-section">
+        <>
+          <div className="host-sheet-backdrop" onClick={() => setPanelOpen(false)} />
+          <aside className="pairing-panel">
+            <div className="host-sheet-header">
+              <span>Studio, Lens &amp; Pairing</span>
+              <button
+                type="button"
+                className="ui-btn"
+                onClick={() => setPanelOpen(false)}
+              >
+                Done ✕
+              </button>
+            </div>
+            <div className="panel-section">
             <div className="panel-title-row">
               <h3>Pair Smartphone</h3>
               <span className="room-badge">{roomId}</span>
@@ -447,8 +603,13 @@ export function HostView() {
 
             <div className="pairing-actions">
               <button type="button" className="ui-btn full" onClick={handleCopyUrl}>
-                {copied ? 'Copied Link!' : 'Copy Pairing Link'}
+                {copied ? 'Copied Link!' : 'Copy Link'}
               </button>
+              {canNativeShare && (
+                <button type="button" className="ui-btn" onClick={handleShareUrl}>
+                  Share
+                </button>
+              )}
               <a
                 className="ui-btn link-btn"
                 href={`/?role=navigator&room=${roomId}`}
@@ -582,108 +743,112 @@ export function HostView() {
             )}
           </div>
         </aside>
+        </>
       )}
 
       {/* Bottom On-Screen Navigation Controls */}
-      <footer className="hud-bottom">
-        <div className="control-cluster">
-          <span className="cluster-title">Move (WASD / Q·E)</span>
-          <div className="dpad-row">
+      {hudVisible && (
+        <footer className="hud-bottom">
+          <div className="control-cluster move-cluster">
+            <span className="cluster-title">Move (WASD / Q·E)</span>
+            <div className="dpad-row">
+              <div className="dpad-grid">
+                <span />
+                <HoldButton
+                  label="↑"
+                  title="Move Forward (W)"
+                  onStart={() => setMoveAxis('forward', 1)}
+                  onEnd={() => setMoveAxis('forward', 0)}
+                />
+                <span />
+                <HoldButton
+                  label="←"
+                  title="Strafe Left (A)"
+                  onStart={() => setMoveAxis('right', -1)}
+                  onEnd={() => setMoveAxis('right', 0)}
+                />
+                <HoldButton
+                  label="↓"
+                  title="Move Backward (S)"
+                  onStart={() => setMoveAxis('forward', -1)}
+                  onEnd={() => setMoveAxis('forward', 0)}
+                />
+                <HoldButton
+                  label="→"
+                  title="Strafe Right (D)"
+                  onStart={() => setMoveAxis('right', 1)}
+                  onEnd={() => setMoveAxis('right', 0)}
+                />
+              </div>
+              <div className="vert-pad">
+                <HoldButton
+                  label="+Y"
+                  title="Move Up (E / Space)"
+                  onStart={() => setMoveAxis('up', 1)}
+                  onEnd={() => setMoveAxis('up', 0)}
+                />
+                <HoldButton
+                  label="-Y"
+                  title="Move Down (Q / C)"
+                  onStart={() => setMoveAxis('up', -1)}
+                  onEnd={() => setMoveAxis('up', 0)}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="hud-center-actions">
+            <button
+              type="button"
+              className="ui-btn"
+              onClick={() => viewportRef.current?.recenterRemote()}
+            >
+              Recenter Phone
+            </button>
+            <button
+              type="button"
+              className="ui-btn"
+              onClick={() => viewportRef.current?.resetCamera()}
+            >
+              Reset Camera
+            </button>
+            <span className="desktop-hint">WASD move · Drag look · Scroll zoom</span>
+            <span className="touch-hint">1F look · 2F pinch/pan</span>
+          </div>
+
+          <div className="control-cluster look-cluster">
+            <span className="cluster-title">Look (Mouse Drag)</span>
             <div className="dpad-grid">
               <span />
               <HoldButton
-                label="↑"
-                title="Move Forward (W)"
-                onStart={() => setMoveAxis('forward', 1)}
-                onEnd={() => setMoveAxis('forward', 0)}
+                label="▲"
+                title="Look Up"
+                onStart={() => setLookAxis('pitch', 1)}
+                onEnd={() => setLookAxis('pitch', 0)}
               />
               <span />
               <HoldButton
-                label="←"
-                title="Strafe Left (A)"
-                onStart={() => setMoveAxis('right', -1)}
-                onEnd={() => setMoveAxis('right', 0)}
+                label="◀"
+                title="Turn Left"
+                onStart={() => setLookAxis('yaw', -1)}
+                onEnd={() => setLookAxis('yaw', 0)}
               />
               <HoldButton
-                label="↓"
-                title="Move Backward (S)"
-                onStart={() => setMoveAxis('forward', -1)}
-                onEnd={() => setMoveAxis('forward', 0)}
+                label="▼"
+                title="Look Down"
+                onStart={() => setLookAxis('pitch', -1)}
+                onEnd={() => setLookAxis('pitch', 0)}
               />
               <HoldButton
-                label="→"
-                title="Strafe Right (D)"
-                onStart={() => setMoveAxis('right', 1)}
-                onEnd={() => setMoveAxis('right', 0)}
-              />
-            </div>
-            <div className="vert-pad">
-              <HoldButton
-                label="+Y"
-                title="Move Up (E / Space)"
-                onStart={() => setMoveAxis('up', 1)}
-                onEnd={() => setMoveAxis('up', 0)}
-              />
-              <HoldButton
-                label="-Y"
-                title="Move Down (Q / C)"
-                onStart={() => setMoveAxis('up', -1)}
-                onEnd={() => setMoveAxis('up', 0)}
+                label="▶"
+                title="Turn Right"
+                onStart={() => setLookAxis('yaw', 1)}
+                onEnd={() => setLookAxis('yaw', 0)}
               />
             </div>
           </div>
-        </div>
-
-        <div className="hud-center-actions">
-          <button
-            type="button"
-            className="ui-btn"
-            onClick={() => viewportRef.current?.recenterRemote()}
-          >
-            Recenter Phone
-          </button>
-          <button
-            type="button"
-            className="ui-btn"
-            onClick={() => viewportRef.current?.resetCamera()}
-          >
-            Reset Camera
-          </button>
-          <span className="desktop-hint">WASD move · Drag look · Scroll zoom</span>
-        </div>
-
-        <div className="control-cluster">
-          <span className="cluster-title">Look (Mouse Drag)</span>
-          <div className="dpad-grid">
-            <span />
-            <HoldButton
-              label="▲"
-              title="Look Up"
-              onStart={() => setLookAxis('pitch', 1)}
-              onEnd={() => setLookAxis('pitch', 0)}
-            />
-            <span />
-            <HoldButton
-              label="◀"
-              title="Turn Left"
-              onStart={() => setLookAxis('yaw', -1)}
-              onEnd={() => setLookAxis('yaw', 0)}
-            />
-            <HoldButton
-              label="▼"
-              title="Look Down"
-              onStart={() => setLookAxis('pitch', -1)}
-              onEnd={() => setLookAxis('pitch', 0)}
-            />
-            <HoldButton
-              label="▶"
-              title="Turn Right"
-              onStart={() => setLookAxis('yaw', 1)}
-              onEnd={() => setLookAxis('yaw', 0)}
-            />
-          </div>
-        </div>
-      </footer>
+        </footer>
+      )}
     </div>
   );
 }

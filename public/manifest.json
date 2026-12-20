@@ -1,0 +1,8 @@
+{
+  "name": "CameraControl Spatial Navigator",
+  "short_name": "CameraControl",
+  "start_url": "/",
+  "display": "fullscreen",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120"
+}

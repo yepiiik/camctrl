@@ -1,6 +1,7 @@
 import type {
   ClientSignalMessage,
   ControlPacket,
+  HostCameraPacket,
   PeerRole,
   PosePacket,
   ServerSignalMessage,
@@ -25,6 +26,7 @@ export interface PeerSessionStatus {
 export interface PeerSessionCallbacks {
   onStatus?: (status: PeerSessionStatus) => void;
   onPose?: (packet: PosePacket) => void;
+  onHostCamera?: (packet: HostCameraPacket) => void;
   onControl?: (packet: ControlPacket) => void;
 }
 
@@ -91,6 +93,45 @@ export class PeerSession {
       try {
         this.sendSignal({
           type: 'relay-pose',
+          roomId: this.roomId,
+          packet,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  public getControlBufferedAmount(): number {
+    if (this.controlChannel && this.controlChannel.readyState === 'open') {
+      return this.controlChannel.bufferedAmount;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      return this.ws.bufferedAmount;
+    }
+    return 0;
+  }
+
+  public sendHostCamera(packet: HostCameraPacket): boolean {
+    if (this.poseChannel && this.poseChannel.readyState === 'open') {
+      try {
+        this.poseChannel.send(JSON.stringify(packet));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (
+      this.status.peerInRoom &&
+      this.ws &&
+      this.ws.readyState === WebSocket.OPEN &&
+      this.ws.bufferedAmount < 65536
+    ) {
+      try {
+        this.sendSignal({
+          type: 'relay-host-camera',
           roomId: this.roomId,
           packet,
         });
@@ -274,6 +315,12 @@ export class PeerSession {
         }
         break;
       }
+      case 'relay-host-camera': {
+        if (!this.status.poseChannelOpen) {
+          this.callbacks.onHostCamera?.(msg.packet);
+        }
+        break;
+      }
       case 'relay-control': {
         this.callbacks.onControl?.(msg.packet);
         break;
@@ -344,12 +391,15 @@ export class PeerSession {
       };
       channel.onmessage = (event) => {
         try {
-          const packet = JSON.parse(String(event.data)) as PosePacket;
-          if (packet && packet.type === 'pose') {
+          const packet = JSON.parse(String(event.data)) as PosePacket | HostCameraPacket;
+          if (!packet) return;
+          if (packet.type === 'pose') {
             this.callbacks.onPose?.(packet);
+          } else if (packet.type === 'host-camera') {
+            this.callbacks.onHostCamera?.(packet);
           }
         } catch {
-          // ignore malformed pose frame
+          // ignore malformed pose/camera frame
         }
       };
     } else if (channel.label === 'control') {

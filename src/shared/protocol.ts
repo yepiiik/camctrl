@@ -19,6 +19,7 @@ export type ClientSignalMessage =
   | { type: 'webrtc-answer'; roomId: string; sdp: RTCSessionDescriptionInit }
   | { type: 'webrtc-ice'; roomId: string; candidate: RTCIceCandidateInit }
   | { type: 'relay-pose'; roomId: string; packet: PosePacket }
+  | { type: 'relay-host-camera'; roomId: string; packet: HostCameraPacket }
   | { type: 'relay-control'; roomId: string; packet: ControlPacket };
 
 export type ServerSignalMessage =
@@ -29,6 +30,7 @@ export type ServerSignalMessage =
   | { type: 'webrtc-answer'; sdp: RTCSessionDescriptionInit }
   | { type: 'webrtc-ice'; candidate: RTCIceCandidateInit }
   | { type: 'relay-pose'; packet: PosePacket }
+  | { type: 'relay-host-camera'; packet: HostCameraPacket }
   | { type: 'relay-control'; packet: ControlPacket }
   | { type: 'error'; message: string };
 
@@ -72,6 +74,7 @@ export interface PosePacket {
   quaternion: [number, number, number, number] | null;
   position: [number, number, number] | null;
   moveInput: [number, number, number];
+  touchLook?: [number, number];
 }
 
 export const MIN_FOCAL_LENGTH_MM = 12;
@@ -118,6 +121,25 @@ export function computeSmoothingAlpha(smoothingPct: number, dtSec: number): numb
   return Math.min(1, Math.max(0, 1 - Math.exp(-dtSec / tau)));
 }
 
+export const SCENE_CHUNK_BYTES = 36864;
+
+export interface HostCameraPacket {
+  type: 'host-camera';
+  ts: number;
+  position: [number, number, number];
+  quaternion: [number, number, number, number];
+  near: number;
+  far: number;
+  focalLengthMm: number;
+  snap: boolean;
+}
+
+export interface SceneFileMeta {
+  name: string;
+  mime: string;
+  size: number;
+}
+
 export type ControlPacket =
   | {
       type: 'capabilities';
@@ -128,6 +150,29 @@ export type ControlPacket =
     }
   | { type: 'set-focal-length'; focalLengthMm: number }
   | { type: 'set-smoothing'; smoothing: number }
+  | { type: 'request-scene'; currentSceneId: string | null }
+  | { type: 'scene-demo'; sceneId: string }
+  | {
+      type: 'scene-start';
+      sceneId: string;
+      transferId: string;
+      sceneName: string;
+      files: SceneFileMeta[];
+      totalChunks: number;
+    }
+  | {
+      type: 'scene-chunk';
+      transferId: string;
+      fileIndex: number;
+      chunkIndex: number;
+      dataBase64: string;
+    }
+  | {
+      type: 'scene-complete';
+      sceneId: string;
+      transferId: string;
+      sceneName: string;
+    }
   | { type: 'recenter' }
   | { type: 'ping'; ts: number }
   | { type: 'pong'; ts: number };

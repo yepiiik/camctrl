@@ -5,6 +5,7 @@ import WebSocket from 'ws';
 import { getOrCreateCerts } from '../server/certs.ts';
 import { getLocalInterfaces } from '../server/network.ts';
 import { attachSignalingServer } from '../server/signaling.ts';
+import { base64ToUint8Array, uint8ToBase64 } from '../src/lib/sceneUtils.ts';
 import {
   DEFAULT_FOCAL_LENGTH_MM,
   DEFAULT_SMOOTHING,
@@ -12,10 +13,12 @@ import {
   MAX_SMOOTHING,
   MIN_FOCAL_LENGTH_MM,
   MIN_SMOOTHING,
+  SCENE_CHUNK_BYTES,
   clampFocalLengthMm,
   clampSmoothing,
   computeSmoothingAlpha,
   focalLengthToHorizontalFovDeg,
+  type HostCameraPacket,
   type NetworkInfoResponse,
   type ServerSignalMessage,
 } from '../src/shared/protocol.ts';
@@ -229,7 +232,43 @@ async function main(): Promise<void> {
     assert.equal(relayedCtrl.type, 'relay-control');
     assert.equal(relayedCtrl.packet.type, 'set-focal-length');
     assert.equal(relayedCtrl.packet.focalLengthMm, 85);
-    console.log('[PASS] WSS relay-pose & relay-control forwarding');
+
+    const sampleHostCam: HostCameraPacket = {
+      type: 'host-camera',
+      ts: Date.now(),
+      position: [0.5, 2.2, 7.5],
+      quaternion: [0, 0, 0, 1],
+      near: 0.05,
+      far: 400,
+      focalLengthMm: 35,
+      snap: true,
+    };
+    hostClient.ws.send(
+      JSON.stringify({ type: 'relay-host-camera', roomId: 'TEST01', packet: sampleHostCam })
+    );
+    const relayedCam = await navClient.nextMessage((m) => m.type === 'relay-host-camera');
+    assert.equal(relayedCam.type, 'relay-host-camera');
+    assert.equal(relayedCam.packet.focalLengthMm, 35);
+    assert.equal(relayedCam.packet.snap, true);
+    assert.deepEqual(relayedCam.packet.position, [0.5, 2.2, 7.5]);
+    console.log('[PASS] WSS relay-pose, relay-control & relay-host-camera forwarding');
+
+    // 5b. Verify base64 scene chunking round-trip on 100,000-byte payload
+    const source = new Uint8Array(100_000);
+    for (let i = 0; i < source.length; i++) source[i] = i % 251;
+    const chunks: Uint8Array[] = [];
+    for (let offset = 0; offset < source.length; offset += SCENE_CHUNK_BYTES) {
+      const slice = source.subarray(offset, Math.min(offset + SCENE_CHUNK_BYTES, source.length));
+      chunks.push(base64ToUint8Array(uint8ToBase64(slice)));
+    }
+    const rebuilt = new Uint8Array(source.length);
+    let cursor = 0;
+    for (const c of chunks) {
+      rebuilt.set(c, cursor);
+      cursor += c.length;
+    }
+    assert.deepEqual(rebuilt, source);
+    console.log(`[PASS] Scene base64 chunking round-trip (${chunks.length} chunks, ${source.length} bytes)`);
 
     // 6. Verify peer-left notification
     navClient.ws.close();
