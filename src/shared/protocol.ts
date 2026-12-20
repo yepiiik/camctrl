@@ -1,0 +1,133 @@
+export interface NetworkInterfaceInfo {
+  name: string;
+  address: string;
+  category: 'vpn' | 'lan' | 'other';
+}
+
+export interface NetworkInfoResponse {
+  port: number;
+  protocol: 'http' | 'https';
+  publicMode: boolean;
+  interfaces: NetworkInterfaceInfo[];
+}
+
+export type PeerRole = 'host' | 'navigator';
+
+export type ClientSignalMessage =
+  | { type: 'join-room'; roomId: string; role: PeerRole }
+  | { type: 'webrtc-offer'; roomId: string; sdp: RTCSessionDescriptionInit }
+  | { type: 'webrtc-answer'; roomId: string; sdp: RTCSessionDescriptionInit }
+  | { type: 'webrtc-ice'; roomId: string; candidate: RTCIceCandidateInit }
+  | { type: 'relay-pose'; roomId: string; packet: PosePacket }
+  | { type: 'relay-control'; roomId: string; packet: ControlPacket };
+
+export type ServerSignalMessage =
+  | { type: 'room-joined'; roomId: string; role: PeerRole; peerConnected: boolean }
+  | { type: 'peer-joined'; roomId: string; role: PeerRole }
+  | { type: 'peer-left'; roomId: string; role: PeerRole }
+  | { type: 'webrtc-offer'; sdp: RTCSessionDescriptionInit }
+  | { type: 'webrtc-answer'; sdp: RTCSessionDescriptionInit }
+  | { type: 'webrtc-ice'; candidate: RTCIceCandidateInit }
+  | { type: 'relay-pose'; packet: PosePacket }
+  | { type: 'relay-control'; packet: ControlPacket }
+  | { type: 'error'; message: string };
+
+export type TrackingMode =
+  | 'webxr-6dof'
+  | 'device-orientation-3dof'
+  | 'sensor-quaternion-3dof'
+  | 'touch-only'
+  | 'idle';
+
+export type CapabilityStatus =
+  | 'active'
+  | 'available'
+  | 'permission-required'
+  | 'denied'
+  | 'unsupported'
+  | 'insecure-context'
+  | 'no-hardware-data'
+  | 'error';
+
+export type CapabilityId =
+  | 'secure-context'
+  | 'webxr-ar'
+  | 'device-orientation'
+  | 'device-motion'
+  | 'absolute-orientation-sensor';
+
+export interface ApiCapabilityEntry {
+  id: CapabilityId;
+  name: string;
+  dof: string;
+  status: CapabilityStatus;
+  detail: string;
+}
+
+export interface PosePacket {
+  type: 'pose';
+  seq: number;
+  ts: number;
+  mode: TrackingMode;
+  quaternion: [number, number, number, number] | null;
+  position: [number, number, number] | null;
+  moveInput: [number, number, number];
+}
+
+export const MIN_FOCAL_LENGTH_MM = 12;
+export const MAX_FOCAL_LENGTH_MM = 200;
+export const DEFAULT_FOCAL_LENGTH_MM = 24;
+export const LENS_PRESETS_MM = [14, 24, 35, 50, 85, 135] as const;
+
+export function clampFocalLengthMm(mm: number): number {
+  return Math.round(
+    Math.min(
+      MAX_FOCAL_LENGTH_MM,
+      Math.max(MIN_FOCAL_LENGTH_MM, Number.isFinite(mm) ? mm : DEFAULT_FOCAL_LENGTH_MM)
+    )
+  );
+}
+
+export function focalLengthToHorizontalFovDeg(mm: number): number {
+  return (2 * Math.atan(35 / (2 * clampFocalLengthMm(mm))) * 180) / Math.PI;
+}
+
+export const MIN_SMOOTHING = 0;
+export const MAX_SMOOTHING = 100;
+export const DEFAULT_SMOOTHING = 40;
+export const SMOOTHING_PRESETS = [0, 20, 40, 70, 95] as const;
+
+export function clampSmoothing(value: number): number {
+  return Math.round(
+    Math.min(
+      MAX_SMOOTHING,
+      Math.max(MIN_SMOOTHING, Number.isFinite(value) ? value : DEFAULT_SMOOTHING)
+    )
+  );
+}
+
+export function smoothingToTimeConstantSec(smoothingPct: number): number {
+  const clamped = clampSmoothing(smoothingPct);
+  if (clamped <= 0) return 0;
+  return 0.015 * Math.pow(55, clamped / 100);
+}
+
+export function computeSmoothingAlpha(smoothingPct: number, dtSec: number): number {
+  const tau = smoothingToTimeConstantSec(smoothingPct);
+  if (tau <= 0 || dtSec <= 0) return 1;
+  return Math.min(1, Math.max(0, 1 - Math.exp(-dtSec / tau)));
+}
+
+export type ControlPacket =
+  | {
+      type: 'capabilities';
+      activeMode: TrackingMode;
+      summary: string;
+      entries: ApiCapabilityEntry[];
+      userAgent: string;
+    }
+  | { type: 'set-focal-length'; focalLengthMm: number }
+  | { type: 'set-smoothing'; smoothing: number }
+  | { type: 'recenter' }
+  | { type: 'ping'; ts: number }
+  | { type: 'pong'; ts: number };
