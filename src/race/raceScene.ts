@@ -15,6 +15,8 @@ export interface PovCarRig {
   chassis: THREE.Group;
   /** Driver head mount positioned at LHD eye level inside the cockpit */
   headMount: THREE.Group;
+  /** Co-Driver head mount positioned at RHD passenger eye level inside the cockpit */
+  codriverHeadMount: THREE.Group;
   /** Steering wheel mesh group (rotate around local Z for steering) */
   steeringWheel: THREE.Group;
   /** 8 shift-light LED meshes (green -> amber -> red) */
@@ -778,10 +780,11 @@ export function buildCrewAvatarMesh(
  */
 export function buildPovCarRig(
   liveryIndex = 0,
-  options: { enableSpotLight?: boolean } = {}
+  options: { enableSpotLight?: boolean; showDriverAvatar?: boolean } = {}
 ): PovCarRig {
   const livery = RALLY_LIVERIES[Math.abs(liveryIndex) % RALLY_LIVERIES.length];
   const enableSpotLight = options.enableSpotLight ?? true;
+  const showDriverAvatar = options.showDriverAvatar ?? false;
   const root = new THREE.Group();
   const chassis = new THREE.Group();
   root.add(chassis);
@@ -791,6 +794,11 @@ export function buildPovCarRig(
   const headMount = new THREE.Group();
   headMount.position.set(DRIVER_X, 0.66, -0.06);
   chassis.add(headMount);
+
+  // Co-Driver head mount inside right-hand passenger seat facing +Z
+  const codriverHeadMount = new THREE.Group();
+  codriverHeadMount.position.set(-0.34, 0.66, -0.06);
+  chassis.add(codriverHeadMount);
 
   const paintBlueMat = new THREE.MeshStandardMaterial({
     color: livery.body,
@@ -1156,10 +1164,63 @@ export function buildPovCarRig(
     tailLightMat.emissiveIntensity = braking ? 2.1 : 0.6;
   };
 
+  // Optional seated 3D Driver teammate visible when playing as Co-Driver in passenger seat
+  if (showDriverAvatar) {
+    const drv = new THREE.Group();
+    drv.position.set(DRIVER_X, 0.14, -0.2);
+
+    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.44, 0.2), paintBlueMat);
+    torso.position.set(0, 0.31, -0.04);
+    torso.rotation.x = 0.16;
+
+    const chestStripe = new THREE.Mesh(new THREE.BoxGeometry(0.37, 0.08, 0.21), liveryGoldMat);
+    chestStripe.position.set(0, 0.36, -0.03);
+    chestStripe.rotation.x = 0.16;
+
+    const thighGeo = new THREE.BoxGeometry(0.13, 0.11, 0.42);
+    const thighL = new THREE.Mesh(thighGeo, paintBlueMat);
+    thighL.position.set(0.09, 0.06, 0.2);
+    const thighR = new THREE.Mesh(thighGeo, paintBlueMat);
+    thighR.position.set(-0.09, 0.06, 0.2);
+
+    const armGeo = new THREE.CylinderGeometry(0.048, 0.042, 0.46, 8);
+    const armL = new THREE.Mesh(armGeo, paintBlueMat);
+    armL.position.set(0.19, 0.32, 0.24);
+    armL.rotation.set(Math.PI * 0.44, 0, -0.22);
+    const armR = new THREE.Mesh(armGeo, paintBlueMat);
+    armR.position.set(-0.19, 0.32, 0.24);
+    armR.rotation.set(Math.PI * 0.44, 0, 0.22);
+
+    const gloveGeo = new THREE.SphereGeometry(0.045, 8, 8);
+    const gloveL = new THREE.Mesh(gloveGeo, carbonMat);
+    gloveL.position.set(0.14, 0.22, 0.46);
+    const gloveR = new THREE.Mesh(gloveGeo, carbonMat);
+    gloveR.position.set(-0.14, 0.22, 0.46);
+
+    const helmetMat = new THREE.MeshStandardMaterial({
+      color: '#f8fafc',
+      roughness: 0.24,
+      metalness: 0.3,
+    });
+    const visorMat = new THREE.MeshStandardMaterial({
+      color: '#0f172a',
+      roughness: 0.12,
+      metalness: 0.9,
+    });
+    const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.135, 14, 10), helmetMat);
+    helmet.position.set(0, 0.63, -0.02);
+    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.075, 0.1), visorMat);
+    visor.position.set(0, 0.64, 0.085);
+
+    drv.add(torso, chestStripe, thighL, thighR, armL, armR, gloveL, gloveR, helmet, visor);
+    chassis.add(drv);
+  }
+
   return {
     root,
     chassis,
     headMount,
+    codriverHeadMount,
     steeringWheel,
     shiftLeds,
     updateShiftLights,

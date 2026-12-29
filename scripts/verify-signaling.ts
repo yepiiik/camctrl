@@ -723,12 +723,8 @@ async function main(): Promise<void> {
       await bob.nextMessage((m) => m.type === 'mp-lobby-state' && m.lobby?.phase === 'racing');
       await charlie.nextMessage((m) => m.type === 'mp-lobby-state' && m.lobby?.phase === 'racing');
 
-      // Alice sends car pose -> Charlie (driver) receives it; Bob (support) must NOT receive it!
-      let bobReceivedPose = false;
-      bob.ws.on('message', (raw) => {
-        const parsed = JSON.parse(raw.toString('utf8')) as ServerSignalMessage;
-        if (parsed.type === 'mp-car-poses') bobReceivedPose = true;
-      });
+      // Alice sends car pose -> both Charlie (driver) and Bob (co-driver passenger seat) receive it
+      // so Bob sees the live rally car & stage rush past while holding his GPS-free clipboard.
       alice.ws.send(
         JSON.stringify({
           type: 'mp-car-pose',
@@ -756,16 +752,17 @@ async function main(): Promise<void> {
       const charliePoses = await charlie.nextMessage((m) => m.type === 'mp-car-poses');
       assert.equal(charliePoses.type, 'mp-car-poses');
       assert.equal(charliePoses.poses[0].carIndex, 0);
-      await new Promise((r) => setTimeout(r, 80));
-      assert.equal(bobReceivedPose, false, 'Support client must NEVER receive live mp-car-poses');
+      const bobPoses = await bob.nextMessage((m) => m.type === 'mp-car-poses');
+      assert.equal(bobPoses.type, 'mp-car-poses');
+      assert.equal(bobPoses.poses[0].carIndex, 0);
 
-      // Bob pins a breadcrumb marker -> Alice (same Car 0) & Bob receive mp-pins-state
-      bob.ws.send(JSON.stringify({ type: 'mp-pin-add', position: [1.5, 0.2, -3.4] }));
+      // Bob pins a push-pin marker on the clipboard -> Alice (same Car 0) & Bob receive mp-pins-state
+      bob.ws.send(JSON.stringify({ type: 'mp-pin-add', position: [0.04, -0.02, 0] }));
       const bobPins = await bob.nextMessage((m) => m.type === 'mp-pins-state' && m.pins.length === 1);
       assert.equal(bobPins.type, 'mp-pins-state');
       assert.equal(bobPins.pins[0].label, '#1');
 
-      console.log('[PASS] Multiplayer WSS hub (lobbies, 2.A crew-pair random, chat, 3.B pose privacy & pins)');
+      console.log('[PASS] Multiplayer WSS hub (lobbies, 2.A crew-pair random, chat, passenger pose relay & clipboard pins)');
     } finally {
       alice.ws.close();
       bob.ws.close();

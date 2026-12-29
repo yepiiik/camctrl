@@ -332,6 +332,7 @@ export function RaceMultiplayerRoot({ onNavigate }: RaceMultiplayerRootProps) {
       <SupportMapView
         lobby={lobby}
         selfPlayerId={selfPlayerId}
+        carPoses={rivalPoses}
         pins={pins}
         onAddPin={(position) => clientRef.current?.send({ type: 'mp-pin-add', position })}
         onRemovePin={(pinId) => clientRef.current?.send({ type: 'mp-pin-remove', pinId })}

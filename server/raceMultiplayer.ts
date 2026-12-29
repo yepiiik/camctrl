@@ -399,9 +399,9 @@ export class RaceMultiplayerHub {
 
         lobby.posesByCar.set(client.carIndex, msg.pose);
         const poses = Array.from(lobby.posesByCar.values());
-        // STRICT PRIVACY (3.B): Never send live car positions to Support/Co-Driver clients!
+        // Deliver poses to all players in the racing lobby so Co-Drivers sit inside the live
+        // moving rally car next to their Driver (their handheld clipboard still has NO live GPS).
         for (const p of lobby.players.values()) {
-          if (p.role === 'support') continue;
           if (p.ws.readyState === WebSocket.OPEN && p.ws.bufferedAmount < 65536) {
             sendMsg(p.ws, { type: 'mp-car-poses', poses });
           }
