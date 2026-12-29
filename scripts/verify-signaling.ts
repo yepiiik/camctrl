@@ -12,7 +12,11 @@ import {
   extractWheelAndHeadFromQuaternion,
 } from '../src/race/raceGyro.ts';
 import { ensureRapierInit, RacePhysicsWorld } from '../src/race/racePhysics.ts';
-import { buildRaceTrack } from '../src/race/raceTrack.ts';
+import {
+  EMBANKMENT_OUTER_OFFSET,
+  TRACK_HALF_WIDTH,
+  buildRaceTrack,
+} from '../src/race/raceTrack.ts';
 import {
   DEFAULT_FOCAL_LENGTH_MM,
   DEFAULT_SMOOTHING,
@@ -429,9 +433,85 @@ async function main(): Promise<void> {
       `[PASS] Race gyro decoupling (yawLeft headYaw=${yawLeftSample.headYaw.toFixed(2)}; wheelRight steer=${steerRightSample.steer.toFixed(2)}; pitchUp=${pitchUpSample.headPitch.toFixed(2)}; pitchDown=${pitchDownSample.headPitch.toFixed(2)})`
     );
 
-    // 9. Verify headless Rapier 3D RacePhysicsWorld gearbox + clutch + forward acceleration
+    // 9. Verify seeded procedural 3D rally generator determinism, scale & non-intersection
+    const rallyA1 = buildRaceTrack('MONTE-42');
+    const rallyA2 = buildRaceTrack('MONTE-42');
+    const rallyB = buildRaceTrack('WALES-99');
+    assert.equal(rallyA1.length, rallyA2.length, 'Same seed must produce identical track length');
+    assert.deepEqual(
+      rallyA1.frames[500].position.toArray(),
+      rallyA2.frames[500].position.toArray(),
+      'Same seed must produce identical 3D spline positions'
+    );
+    assert.notEqual(
+      Math.round(rallyA1.length * 100),
+      Math.round(rallyB.length * 100),
+      'Different seeds must generate distinct rally stages'
+    );
+    assert.ok(
+      rallyA1.length >= 9600,
+      `Expected >= 9.6 km encircled rally stage (5+ min race), got ${(rallyA1.length / 1000).toFixed(2)} km`
+    );
+    const elevSpan = rallyA1.maxElevation - rallyA1.minElevation;
+    assert.ok(elevSpan >= 18, `Expected >= 18 m 3D elevation relief, got ${elevSpan.toFixed(1)} m`);
+    const closeDist = rallyA1.frames[0].position.distanceTo(
+      rallyA1.frames[rallyA1.frames.length - 1].position
+    );
+    assert.ok(closeDist < 20, `Expected closed rally loop (< 20 m gap), got ${closeDist.toFixed(1)} m`);
+
+    // Check non-adjacent corridor clearance so the loop never self-intersects
+    let minNonAdjDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < rallyA1.frames.length; i += 8) {
+      const pi = rallyA1.frames[i].position;
+      for (let j = i + 40; j < rallyA1.frames.length; j += 8) {
+        if (rallyA1.frames.length - (j - i) < 40) continue;
+        const pj = rallyA1.frames[j].position;
+        const d = Math.hypot(pi.x - pj.x, pi.z - pj.z);
+        if (d < minNonAdjDist) minNonAdjDist = d;
+      }
+    }
+    assert.ok(
+      minNonAdjDist > 20,
+      `Expected non-intersecting rally corridor (> 20 m clearance), got ${minNonAdjDist.toFixed(1)} m`
+    );
+    assert.ok(
+      TRACK_HALF_WIDTH >= 7.0,
+      `Expected road width >= 14 m (3 rally cars abreast), got ${(TRACK_HALF_WIDTH * 2).toFixed(1)} m`
+    );
+
+    // Verify non-folding embankment Jacobian & zero road intrusion across multiple seeds
+    for (const s of ['RALLY-01', 'MONTE-42', 'WALES-99']) {
+      const trk = buildRaceTrack(s);
+      let maxCurvProd = 0;
+      for (let i = 0; i < trk.frames.length; i++) {
+        const f = trk.frames[i];
+        const prod = Math.abs(f.curvature) * EMBANKMENT_OUTER_OFFSET;
+        if (prod > maxCurvProd) maxCurvProd = prod;
+        if (i % 4 === 0) {
+          for (const side of [-1, 1]) {
+            const cx = f.position.x + f.right.x * side * 11.4;
+            const cz = f.position.z + f.right.z * side * 11.4;
+            const check = trk.sampleProximity(cx, cz);
+            assert.ok(
+              check.absLateral > TRACK_HALF_WIDTH + 1.5,
+              `Seed ${s} frame ${i} berm crest intruded on road (absLateral=${check.absLateral.toFixed(2)})`
+            );
+          }
+        }
+      }
+      assert.ok(
+        maxCurvProd < 0.92,
+        `Seed ${s} curvature too sharp for non-folding embankment (max |k|*W=${maxCurvProd.toFixed(3)})`
+      );
+    }
+
+    console.log(
+      `[PASS] Seeded 3D rally generator ('${rallyA1.seed}': ${(rallyA1.length / 1000).toFixed(2)} km, ${(TRACK_HALF_WIDTH * 2).toFixed(0)} m wide, ${elevSpan.toFixed(1)} m relief, min clearance ${minNonAdjDist.toFixed(1)} m, non-folding verified)`
+    );
+
+    // 10. Verify headless Rapier 3D RacePhysicsWorld gearbox + clutch + forward acceleration
     await ensureRapierInit();
-    const track = buildRaceTrack();
+    const track = buildRaceTrack('RALLY-01');
     const physics = new RacePhysicsWorld(track);
     try {
       assert.equal(physics.getGear(), 1);
@@ -521,8 +601,175 @@ async function main(): Promise<void> {
       console.log(
         `[PASS] Rapier 3D RacePhysicsWorld (1st => ${snap.speedKmh.toFixed(1)} km/h; 2nd->3rd: ${afterSettle.speedKmh.toFixed(1)} => ${runSnap.speedKmh.toFixed(1)} km/h, ${Math.round(afterSettle.rpm)} => ${Math.round(runSnap.rpm)} RPM)`
       );
+
+      // Verify directSteer bypasses internal steering ramp for unified gyro smoother
+      physics.restartRace();
+      const ramped = physics.step(1 / 60, { steer: 0.5, gas: 0, brake: 0, clutch: 0 });
+      assert.ok(
+        ramped.steerAngle > 0 && ramped.steerAngle < 0.5,
+        `Expected ramped steering without directSteer, got ${ramped.steerAngle}`
+      );
+      const direct = physics.step(1 / 60, {
+        steer: 0.5,
+        gas: 0,
+        brake: 0,
+        clutch: 0,
+        directSteer: true,
+      });
+      assert.equal(direct.steerAngle, 0.5);
+      console.log(
+        `[PASS] Race steering directSteer bypass (ramped=${ramped.steerAngle.toFixed(3)}, direct=${direct.steerAngle.toFixed(3)})`
+      );
+
+      // 11. Verify staggered 2x2 starting grid & physical Rapier car-to-car collision (4.B)
+      const car0 = new RacePhysicsWorld(track, 0);
+      const car1 = new RacePhysicsWorld(track, 1);
+      try {
+        const s0 = car0.getSnapshot();
+        const s1 = car1.getSnapshot();
+        const gridSep = Math.hypot(s0.position.x - s1.position.x, s0.position.z - s1.position.z);
+        assert.ok(gridSep > 6, `Expected staggered grid separation > 6 m, got ${gridSep.toFixed(2)} m`);
+
+        // Place rival car collider 6.5 m directly ahead of car0 along its forward vector
+        const fx = Math.sin(s0.yaw);
+        const fz = Math.cos(s0.yaw);
+        car0.syncRivalCars(
+          [
+            {
+              carIndex: 1,
+              position: [s0.position.x + fx * 6.5, s0.position.y, s0.position.z + fz * 6.5],
+              velocity: [0, 0, 0],
+              yaw: s0.yaw,
+            },
+          ],
+          0
+        );
+        let sawImpact = false;
+        let hitSnap = car0.getSnapshot();
+        for (let i = 0; i < 90; i++) {
+          hitSnap = car0.step(1 / 60, { steer: 0, gas: 1, brake: 0, clutch: 0 });
+          if (hitSnap.impactTrauma > 0) {
+            sawImpact = true;
+            break;
+          }
+        }
+        assert.ok(sawImpact, 'Expected physical car-to-car Rapier collision trauma > 0');
+        console.log(
+          `[PASS] Staggered 2x2 grid & physical car-to-car collision (sep=${gridSep.toFixed(1)} m, trauma=${hitSnap.impactTrauma.toFixed(2)})`
+        );
+      } finally {
+        car0.dispose();
+        car1.dispose();
+      }
     } finally {
       physics.dispose();
+    }
+
+    // 12. Verify Multiplayer WSS Hub (1.B multi-room, 2.A crew-pairing random, 3.B pose privacy & pins, chat)
+    const alice = await createWsClient(port);
+    const bob = await createWsClient(port);
+    const charlie = await createWsClient(port);
+    try {
+      alice.ws.send(JSON.stringify({ type: 'mp-hello', nickname: 'Alice' }));
+      await alice.nextMessage((m) => m.type === 'mp-welcome');
+      bob.ws.send(JSON.stringify({ type: 'mp-hello', nickname: 'Bob' }));
+      await bob.nextMessage((m) => m.type === 'mp-welcome');
+      charlie.ws.send(JSON.stringify({ type: 'mp-hello', nickname: 'Charlie' }));
+      await charlie.nextMessage((m) => m.type === 'mp-welcome');
+
+      alice.ws.send(JSON.stringify({ type: 'mp-create-lobby', name: 'Test Stage', seed: 'MP-SEED-7' }));
+      const aliceState1 = await alice.nextMessage((m) => m.type === 'mp-lobby-state');
+      assert.equal(aliceState1.type, 'mp-lobby-state');
+      assert.ok(aliceState1.lobby);
+      const lobbyId = aliceState1.lobby.lobbyId;
+
+      bob.ws.send(JSON.stringify({ type: 'mp-list-lobbies' }));
+      const listMsg = await bob.nextMessage(
+        (m) => m.type === 'mp-lobbies-list' && m.lobbies.some((l) => l.lobbyId === lobbyId && l.seed === 'MP-SEED-7')
+      );
+      assert.equal(listMsg.type, 'mp-lobbies-list');
+
+      bob.ws.send(JSON.stringify({ type: 'mp-join-lobby', lobbyId }));
+      await bob.nextMessage((m) => m.type === 'mp-lobby-state');
+      charlie.ws.send(JSON.stringify({ type: 'mp-join-lobby', lobbyId }));
+      await charlie.nextMessage((m) => m.type === 'mp-lobby-state');
+
+      // Alice takes Car 0 Driver
+      alice.ws.send(JSON.stringify({ type: 'mp-select-slot', carIndex: 0, role: 'driver' }));
+      await alice.nextMessage((m) => m.type === 'mp-lobby-state' && Boolean(m.lobby?.players.some((p) => p.nickname === 'Alice' && p.carIndex === 0 && p.role === 'driver')));
+
+      // Bob clicks Random -> crew-pairing (2.A) must pair Bob into Car 0 Support!
+      bob.ws.send(JSON.stringify({ type: 'mp-random-slot' }));
+      const bobPaired = await bob.nextMessage(
+        (m) => m.type === 'mp-lobby-state' && Boolean(m.lobby?.players.some((p) => p.nickname === 'Bob' && p.carIndex !== null))
+      );
+      assert.equal(bobPaired.type, 'mp-lobby-state');
+      const bobInfo = bobPaired.lobby?.players.find((p) => p.nickname === 'Bob');
+      assert.equal(bobInfo?.carIndex, 0, 'Expected crew-pairing Random to fill Car 0');
+      assert.equal(bobInfo?.role, 'support', 'Expected crew-pairing Random to assign Support role');
+
+      // Charlie takes Car 1 Driver
+      charlie.ws.send(JSON.stringify({ type: 'mp-select-slot', carIndex: 1, role: 'driver' }));
+      await charlie.nextMessage((m) => m.type === 'mp-lobby-state' && Boolean(m.lobby?.players.some((p) => p.nickname === 'Charlie' && p.carIndex === 1 && p.role === 'driver')));
+
+      // Chat broadcast check
+      alice.ws.send(JSON.stringify({ type: 'mp-chat', text: 'Glhf crews!' }));
+      const bobChat = await bob.nextMessage((m) => m.type === 'mp-chat-message' && m.message.text === 'Glhf crews!');
+      assert.equal(bobChat.type, 'mp-chat-message');
+
+      // Host force-starts race
+      alice.ws.send(JSON.stringify({ type: 'mp-force-start' }));
+      await alice.nextMessage((m) => m.type === 'mp-lobby-state' && m.lobby?.phase === 'racing');
+      await bob.nextMessage((m) => m.type === 'mp-lobby-state' && m.lobby?.phase === 'racing');
+      await charlie.nextMessage((m) => m.type === 'mp-lobby-state' && m.lobby?.phase === 'racing');
+
+      // Alice sends car pose -> Charlie (driver) receives it; Bob (support) must NOT receive it!
+      let bobReceivedPose = false;
+      bob.ws.on('message', (raw) => {
+        const parsed = JSON.parse(raw.toString('utf8')) as ServerSignalMessage;
+        if (parsed.type === 'mp-car-poses') bobReceivedPose = true;
+      });
+      alice.ws.send(
+        JSON.stringify({
+          type: 'mp-car-pose',
+          pose: {
+            carIndex: 0,
+            ts: Date.now(),
+            position: [12, 3, 45],
+            velocity: [0, 0, 10],
+            yaw: 0.2,
+            roadPitchRad: 0,
+            chassisRollRad: 0,
+            chassisPitchRad: 0,
+            steerAngle: 0,
+            forwardSpeedMs: 10,
+            speedKmh: 36,
+            gear: 2,
+            rpm: 4100,
+            braking: false,
+            progressPct: 1,
+            finished: false,
+            finishTimeMs: null,
+          },
+        })
+      );
+      const charliePoses = await charlie.nextMessage((m) => m.type === 'mp-car-poses');
+      assert.equal(charliePoses.type, 'mp-car-poses');
+      assert.equal(charliePoses.poses[0].carIndex, 0);
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(bobReceivedPose, false, 'Support client must NEVER receive live mp-car-poses');
+
+      // Bob pins a breadcrumb marker -> Alice (same Car 0) & Bob receive mp-pins-state
+      bob.ws.send(JSON.stringify({ type: 'mp-pin-add', position: [1.5, 0.2, -3.4] }));
+      const bobPins = await bob.nextMessage((m) => m.type === 'mp-pins-state' && m.pins.length === 1);
+      assert.equal(bobPins.type, 'mp-pins-state');
+      assert.equal(bobPins.pins[0].label, '#1');
+
+      console.log('[PASS] Multiplayer WSS hub (lobbies, 2.A crew-pair random, chat, 3.B pose privacy & pins)');
+    } finally {
+      alice.ws.close();
+      bob.ws.close();
+      charlie.ws.close();
     }
 
     console.log('\nAll signaling verification checks passed.');

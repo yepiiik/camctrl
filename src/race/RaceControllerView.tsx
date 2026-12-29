@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PeerSession, type PeerSessionStatus } from '../lib/webrtc.ts';
 import { SpatialSensorManager } from '../lib/spatialSensors.ts';
-import type { RaceTelemetryPacket } from '../shared/protocol.ts';
+import {
+  DEFAULT_SMOOTHING,
+  MAX_SMOOTHING,
+  MIN_SMOOTHING,
+  SMOOTHING_PRESETS,
+  clampSmoothing,
+  computeSmoothingAlpha,
+  type RaceTelemetryPacket,
+} from '../shared/protocol.ts';
 import {
   calibrateGyroQuaternion,
   extractWheelAndHeadFromQuaternion,
@@ -108,6 +116,9 @@ export function RaceControllerView({ roomId }: RaceControllerViewProps) {
   const autoGasRef = useRef(false);
   const touchSteerRef = useRef(0);
   const gyroEnabledRef = useRef(false);
+  const smoothingRef = useRef<number>(DEFAULT_SMOOTHING);
+  const snapPreviewRef = useRef<boolean>(true);
+  const previewRef = useRef({ steer: 0, yaw: 0, pitch: 0 });
 
   const [rtcStatus, setRtcStatus] = useState<PeerSessionStatus>({
     signalingState: 'connecting',
@@ -128,8 +139,14 @@ export function RaceControllerView({ roomId }: RaceControllerViewProps) {
   const [wheelSteer, setWheelSteer] = useState(0);
   const [headYaw, setHeadYaw] = useState(0);
   const [headPitch, setHeadPitch] = useState(0);
+  const [smoothing, setSmoothing] = useState<number>(DEFAULT_SMOOTHING);
+  const [smoothPopoverOpen, setSmoothPopoverOpen] = useState(false);
   const [touchSteer, setTouchSteer] = useState(0);
   const [telemetry, setTelemetry] = useState<RaceTelemetryPacket>(DEFAULT_TEL);
+  const [stageSeed, setStageSeed] = useState<string>(() => {
+    const s = new URLSearchParams(window.location.search).get('seed');
+    return s && s.trim() ? s.trim().toUpperCase() : 'RALLY-01';
+  });
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   // Sync WebRTC / WSS :443 connection
@@ -140,6 +157,20 @@ export function RaceControllerView({ roomId }: RaceControllerViewProps) {
       },
       onRaceTelemetry: (packet) => {
         setTelemetry(packet);
+        if (packet.seed) {
+          setStageSeed(packet.seed);
+        }
+      },
+      onControl: (packet) => {
+        if (packet.type === 'set-smoothing') {
+          const clamped = clampSmoothing(packet.smoothing);
+          smoothingRef.current = clamped;
+          setSmoothing(clamped);
+        } else if (packet.type === 'set-race-seed') {
+          setStageSeed(packet.seed);
+        } else if (packet.type === 'ping') {
+          session.sendControl({ type: 'pong', ts: packet.ts });
+        }
       },
     });
     sessionRef.current = session;
@@ -160,11 +191,14 @@ export function RaceControllerView({ roomId }: RaceControllerViewProps) {
     };
   }, []);
 
-  // Stream RaceInputPacket at ~50 Hz to Host
+  // Stream raw RaceInputPacket at ~50 Hz to Host; smooth local visual preview
   useEffect(() => {
     let lastUiUpdate = 0;
+    let prevTickTime = performance.now();
     const timer = window.setInterval(() => {
       const now = performance.now();
+      const dtSec = Math.min(0.1, Math.max(0.001, (now - prevTickTime) / 1000));
+      prevTickTime = now;
       let steer = touchSteerRef.current;
       let yaw = 0;
       let pitch = 0;
@@ -175,6 +209,7 @@ export function RaceControllerView({ roomId }: RaceControllerViewProps) {
         if (sample.quaternion) {
           if (!calibRef.current) {
             calibRef.current = calibrateGyroQuaternion(sample.quaternion);
+            snapPreviewRef.current = true;
           }
           const extracted = extractWheelAndHeadFromQuaternion(
             sample.quaternion,
@@ -200,11 +235,27 @@ export function RaceControllerView({ roomId }: RaceControllerViewProps) {
         clutch: pedalsRef.current.clutch,
       });
 
+      if (gyroActive) {
+        const alpha =
+          snapPreviewRef.current || smoothingRef.current <= 0
+            ? 1
+            : computeSmoothingAlpha(smoothingRef.current, dtSec);
+        snapPreviewRef.current = false;
+        previewRef.current.steer += (steer - previewRef.current.steer) * alpha;
+        previewRef.current.yaw += (yaw - previewRef.current.yaw) * alpha;
+        previewRef.current.pitch += (pitch - previewRef.current.pitch) * alpha;
+      } else {
+        previewRef.current.steer = steer;
+        previewRef.current.yaw = 0;
+        previewRef.current.pitch = 0;
+        snapPreviewRef.current = true;
+      }
+
       if (now - lastUiUpdate >= 32) {
         lastUiUpdate = now;
-        setWheelSteer(steer);
-        setHeadYaw(yaw);
-        setHeadPitch(pitch);
+        setWheelSteer(previewRef.current.steer);
+        setHeadYaw(previewRef.current.yaw);
+        setHeadPitch(previewRef.current.pitch);
       }
     }, 20);
     return () => window.clearInterval(timer);
@@ -251,6 +302,7 @@ export function RaceControllerView({ roomId }: RaceControllerViewProps) {
       return;
     }
     calibRef.current = null;
+    snapPreviewRef.current = true;
     gyroEnabledRef.current = true;
     setGyroEnabled(true);
     setGyroStatusText('Tilt wheel to steer · Turn phone to look');
@@ -263,7 +315,18 @@ export function RaceControllerView({ roomId }: RaceControllerViewProps) {
     } else {
       calibRef.current = null;
     }
+    snapPreviewRef.current = true;
     sessionRef.current?.sendControl({ type: 'recenter' });
+  }, []);
+
+  const handleSmoothingChange = useCallback((nextVal: number) => {
+    const clamped = clampSmoothing(nextVal);
+    smoothingRef.current = clamped;
+    setSmoothing(clamped);
+    sessionRef.current?.sendControl({
+      type: 'set-smoothing',
+      smoothing: clamped,
+    });
   }, []);
 
   const sendShift = useCallback((delta: 1 | -1) => {
@@ -318,6 +381,14 @@ export function RaceControllerView({ roomId }: RaceControllerViewProps) {
           </button>
           <button
             type="button"
+            className={`nav-icon-btn ${smoothPopoverOpen ? 'open' : ''}`}
+            data-skip-autofs="true"
+            onClick={() => setSmoothPopoverOpen((v) => !v)}
+          >
+            {smoothing === 0 ? 'Smooth Off ▾' : `Smooth ${smoothing}% ▾`}
+          </button>
+          <button
+            type="button"
             className="nav-icon-btn"
             data-skip-autofs="true"
             onClick={handleRecenter}
@@ -342,6 +413,57 @@ export function RaceControllerView({ roomId }: RaceControllerViewProps) {
           </button>
         </div>
       </header>
+
+      {/* Gyro Smoother Popover */}
+      {smoothPopoverOpen && (
+        <>
+          <div
+            className="nav-popover-backdrop"
+            onClick={() => setSmoothPopoverOpen(false)}
+          />
+          <div
+            className="nav-popover-card race-smooth-popover"
+            role="dialog"
+            aria-label="Gyro smoother"
+          >
+            <div className="nav-popover-header">
+              <span>Gyro Smoother · {smoothing === 0 ? 'Off' : `${smoothing}%`}</span>
+              <button
+                type="button"
+                className="nav-pop-close"
+                data-skip-autofs="true"
+                onClick={() => setSmoothPopoverOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="smoother-presets">
+              {SMOOTHING_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  data-skip-autofs="true"
+                  className={`preset-btn ${smoothing === preset ? 'active' : ''}`}
+                  onClick={() => handleSmoothingChange(preset)}
+                >
+                  {preset === 0 ? 'Off' : `${preset}%`}
+                </button>
+              ))}
+            </div>
+            <input
+              type="range"
+              className="lens-range"
+              data-skip-autofs="true"
+              min={MIN_SMOOTHING}
+              max={MAX_SMOOTHING}
+              step={1}
+              value={smoothing}
+              aria-label="Gyroscope smoothing percentage"
+              onChange={(e) => handleSmoothingChange(Number(e.target.value))}
+            />
+          </div>
+        </>
+      )}
 
       {/* Main Zero-Scroll Steering & Telemetry Deck */}
       <main className="ctrl-deck">
@@ -389,7 +511,7 @@ export function RaceControllerView({ roomId }: RaceControllerViewProps) {
                 <span>KM/H</span>
               </div>
               <div className="ctrl-lap-line">
-                L{telemetry.lap}/{telemetry.totalLaps} · {formatLapTime(telemetry.lapTimeMs)}
+                S{telemetry.progressPct ?? 0}% · {formatLapTime(telemetry.lapTimeMs)} · {stageSeed}
               </div>
             </div>
           </div>

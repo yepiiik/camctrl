@@ -9,6 +9,7 @@ import type {
   ServerSignalMessage,
 } from '../src/shared/protocol.ts';
 import { getLocalInterfaces } from './network.ts';
+import { RaceMultiplayerHub } from './raceMultiplayer.ts';
 
 type SupportedServer = HttpServer | HttpsServer | Http2SecureServer;
 
@@ -102,6 +103,7 @@ function synthesizeMdnsCandidates(
 export function attachSignalingServer(httpServer: SupportedServer): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true });
   const rooms = new Map<string, RoomState>();
+  const mpHub = new RaceMultiplayerHub();
 
   // Keep idle WebSocket connections alive through Nginx Ingress
   const pingInterval = setInterval(() => {
@@ -112,7 +114,10 @@ export function attachSignalingServer(httpServer: SupportedServer): WebSocketSer
     }
   }, 25000);
   pingInterval.unref();
-  const clearPing = () => clearInterval(pingInterval);
+  const clearPing = () => {
+    clearInterval(pingInterval);
+    mpHub.dispose();
+  };
   wss.on('close', clearPing);
   httpServer.on('close', clearPing);
 
@@ -170,6 +175,11 @@ export function attachSignalingServer(httpServer: SupportedServer): WebSocketSer
 
       if (!msg || typeof msg !== 'object' || !('type' in msg)) {
         sendJson(ws, { type: 'error', message: 'Malformed signaling payload.' });
+        return;
+      }
+
+      if (typeof msg.type === 'string' && msg.type.startsWith('mp-')) {
+        mpHub.handleMessage(ws, msg);
         return;
       }
 
@@ -270,6 +280,7 @@ export function attachSignalingServer(httpServer: SupportedServer): WebSocketSer
     });
 
     ws.on('close', () => {
+      mpHub.removeSocket(ws);
       if (currentConn) {
         removeClient(currentConn);
         currentConn = null;
@@ -277,6 +288,7 @@ export function attachSignalingServer(httpServer: SupportedServer): WebSocketSer
     });
 
     ws.on('error', () => {
+      mpHub.removeSocket(ws);
       if (currentConn) {
         removeClient(currentConn);
         currentConn = null;

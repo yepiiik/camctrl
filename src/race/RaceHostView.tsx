@@ -2,9 +2,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { PeerSession, type PeerSessionStatus } from '../lib/webrtc.ts';
 import { SpatialSensorManager } from '../lib/spatialSensors.ts';
-import type {
-  NetworkInfoResponse,
-  NetworkInterfaceInfo,
+import {
+  DEFAULT_SMOOTHING,
+  MAX_SMOOTHING,
+  MIN_SMOOTHING,
+  SMOOTHING_PRESETS,
+  clampSmoothing,
+  type MpCarPose,
+  type MpChatMessage,
+  type MpLobbyState,
+  type NetworkInfoResponse,
+  type NetworkInterfaceInfo,
 } from '../shared/protocol.ts';
 import {
   IDLE_RPM,
@@ -13,6 +21,10 @@ import {
   TOTAL_LAPS,
 } from './raceConstants.ts';
 import type { RacePhysicsSnapshot } from './racePhysics.ts';
+import {
+  generateRandomRaceSeed,
+  normalizeRaceSeed,
+} from './raceTrack.ts';
 import { RaceViewport, type RaceViewportHandle } from './RaceViewport.tsx';
 
 function generateRoomCode(): string {
@@ -100,13 +112,26 @@ function PedalButton({ label, subLabel, className, onChange }: PedalBtnProps) {
   );
 }
 
+export interface RaceHostMultiplayerProps {
+  lobby: MpLobbyState;
+  selfPlayerId: string | null;
+  carIndex: number;
+  rivalPoses: MpCarPose[];
+  onLocalPose: (pose: MpCarPose) => void;
+  onSendChat: (text: string) => void;
+  onLeaveLobby: () => void;
+  onReturnToLobby: () => void;
+}
+
 interface RaceHostViewProps {
   onNavigate: (path: string) => void;
+  multiplayer?: RaceHostMultiplayerProps;
 }
 
 const INITIAL_SNAP: RacePhysicsSnapshot = {
   position: { x: 0, y: 0.5, z: 0 },
   yaw: 0,
+  roadPitchRad: 0,
   speedMs: 0,
   speedKmh: 0,
   forwardSpeedMs: 0,
@@ -127,17 +152,50 @@ const INITIAL_SNAP: RacePhysicsSnapshot = {
   totalLaps: TOTAL_LAPS,
   lapTimeMs: 0,
   bestLapMs: null,
+  progressPct: 0,
   raceFinished: false,
   nextCheckpoint: 1,
 };
 
-export function RaceHostView({ onNavigate }: RaceHostViewProps) {
+function getInitialSeed(): string {
+  return normalizeRaceSeed(new URLSearchParams(window.location.search).get('seed'));
+}
+
+export function RaceHostView({ onNavigate, multiplayer }: RaceHostViewProps) {
   const viewportRef = useRef<RaceViewportHandle | null>(null);
   const sessionRef = useRef<PeerSession | null>(null);
   const sensorRef = useRef<SpatialSensorManager | null>(null);
   const gyroPollRef = useRef<number | null>(null);
+  const smoothingRef = useRef<number>(DEFAULT_SMOOTHING);
+  const initialSeed = multiplayer ? multiplayer.lobby.seed : getInitialSeed();
+  const seedRef = useRef<string>(initialSeed);
 
   const [roomId] = useState<string>(getInitialRoomId);
+  const [seed, setSeed] = useState<string>(() => initialSeed);
+  const [seedDraft, setSeedDraft] = useState<string>(() => initialSeed);
+  const [seedPopoverOpen, setSeedPopoverOpen] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatDraft, setChatDraft] = useState('');
+  const [stageInfo, setStageInfo] = useState<{ lengthKm: number; elevSpanM: number }>({
+    lengthKm: 10.2,
+    elevSpanM: 40,
+  });
+
+  // Sync multiplayer seed & rival car poses into the 3D viewport + Rapier physics
+  useEffect(() => {
+    if (!multiplayer) return;
+    const mpSeed = multiplayer.lobby.seed;
+    if (mpSeed !== seedRef.current) {
+      seedRef.current = mpSeed;
+      setSeed(mpSeed);
+      setSeedDraft(mpSeed);
+    }
+  }, [multiplayer?.lobby.seed]);
+
+  useEffect(() => {
+    if (!multiplayer) return;
+    viewportRef.current?.setRivalPoses(multiplayer.rivalPoses);
+  }, [multiplayer?.rivalPoses]);
   const [engineReady, setEngineReady] = useState(false);
   const [engineError, setEngineError] = useState<string | null>(null);
   const [snap, setSnap] = useState<RacePhysicsSnapshot>(INITIAL_SNAP);
@@ -145,6 +203,8 @@ export function RaceHostView({ onNavigate }: RaceHostViewProps) {
   const [autoGas, setAutoGas] = useState(false);
   const [gyroEnabled, setGyroEnabled] = useState(false);
   const [gyroHint, setGyroHint] = useState<string | null>(null);
+  const [smoothing, setSmoothing] = useState<number>(DEFAULT_SMOOTHING);
+  const [smoothPopoverOpen, setSmoothPopoverOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [qrDrawerOpen, setQrDrawerOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -202,8 +262,8 @@ export function RaceHostView({ onNavigate }: RaceHostViewProps) {
     const protocol = window.location.protocol === 'http:' ? 'http:' : 'https:';
     const cleanHost = hostAddress.trim() || window.location.hostname;
     const portSuffix = window.location.port ? `:${window.location.port}` : '';
-    return `${protocol}//${cleanHost}${portSuffix}/race?role=navigator&room=${roomId}`;
-  }, [hostAddress, roomId]);
+    return `${protocol}//${cleanHost}${portSuffix}/race?role=navigator&room=${roomId}&seed=${encodeURIComponent(seed)}`;
+  }, [hostAddress, roomId, seed]);
 
   useEffect(() => {
     let cancelled = false;
@@ -225,9 +285,27 @@ export function RaceHostView({ onNavigate }: RaceHostViewProps) {
 
   // Connect WebRTC PeerSession as host for optional paired phone controller
   useEffect(() => {
+    let wasControlReady = false;
+    let wasControlChannelOpen = false;
+
     const session = new PeerSession(roomId, 'host', {
       onStatus: (status) => {
         setRtcStatus(status);
+        if (
+          (!wasControlReady && status.controlReady) ||
+          (!wasControlChannelOpen && status.controlChannelOpen)
+        ) {
+          session.sendControl({
+            type: 'set-smoothing',
+            smoothing: smoothingRef.current,
+          });
+          session.sendControl({
+            type: 'set-race-seed',
+            seed: seedRef.current,
+          });
+        }
+        wasControlReady = status.controlReady;
+        wasControlChannelOpen = status.controlChannelOpen;
       },
       onRaceInput: (packet) => {
         viewportRef.current?.applyRemoteInput(packet);
@@ -237,6 +315,19 @@ export function RaceHostView({ onNavigate }: RaceHostViewProps) {
           viewportRef.current?.shiftGear(packet.delta, packet.clutch);
         } else if (packet.type === 'race-reset-car') {
           viewportRef.current?.resetCar();
+        } else if (packet.type === 'set-smoothing') {
+          const clamped = clampSmoothing(packet.smoothing);
+          smoothingRef.current = clamped;
+          setSmoothing(clamped);
+          viewportRef.current?.setSmoothing(clamped);
+        } else if (packet.type === 'set-race-seed') {
+          const nextSeed = normalizeRaceSeed(packet.seed);
+          seedRef.current = nextSeed;
+          setSeed(nextSeed);
+          setSeedDraft(nextSeed);
+          const url = new URL(window.location.href);
+          url.searchParams.set('seed', nextSeed);
+          window.history.replaceState({}, '', `${url.pathname}${url.search}`);
         } else if (packet.type === 'recenter') {
           viewportRef.current?.recenterHeadAndWheel();
         } else if (packet.type === 'ping') {
@@ -320,6 +411,32 @@ export function RaceHostView({ onNavigate }: RaceHostViewProps) {
     });
   }, []);
 
+  const handleSmoothingChange = useCallback((nextVal: number) => {
+    const clamped = clampSmoothing(nextVal);
+    smoothingRef.current = clamped;
+    setSmoothing(clamped);
+    viewportRef.current?.setSmoothing(clamped);
+    sessionRef.current?.sendControl({
+      type: 'set-smoothing',
+      smoothing: clamped,
+    });
+  }, []);
+
+  const applySeed = useCallback((raw: string) => {
+    const nextSeed = normalizeRaceSeed(raw);
+    seedRef.current = nextSeed;
+    setSeed(nextSeed);
+    setSeedDraft(nextSeed);
+    setSeedPopoverOpen(false);
+    const url = new URL(window.location.href);
+    url.searchParams.set('seed', nextSeed);
+    window.history.replaceState({}, '', `${url.pathname}${url.search}`);
+    sessionRef.current?.sendControl({
+      type: 'set-race-seed',
+      seed: nextSeed,
+    });
+  }, []);
+
   const handleCopyUrl = useCallback(() => {
     void navigator.clipboard.writeText(pairingUrl).then(() => {
       setCopied(true);
@@ -346,8 +463,14 @@ export function RaceHostView({ onNavigate }: RaceHostViewProps) {
     <div className="race-host-root">
       <RaceViewport
         ref={viewportRef}
+        seed={seed}
+        carIndex={multiplayer?.carIndex ?? 0}
         onReady={() => setEngineReady(true)}
+        onStageBuilt={(info) => {
+          setStageInfo({ lengthKm: info.lengthKm, elevSpanM: info.elevSpanM });
+        }}
         onError={(msg) => setEngineError(msg)}
+        onLocalPose={multiplayer?.onLocalPose}
         onTelemetry={(nextSnap, isRemote) => {
           setSnap(nextSnap);
           setRemoteActive(isRemote);
@@ -380,19 +503,56 @@ export function RaceHostView({ onNavigate }: RaceHostViewProps) {
           <button
             type="button"
             className="race-chip-btn"
-            onClick={() => onNavigate('/')}
+            onClick={() => (multiplayer ? multiplayer.onLeaveLobby() : onNavigate('/'))}
           >
-            ← Menu
+            {multiplayer ? '← Lobbies' : '← Menu'}
           </button>
           <div className="race-lap-pill">
             <span>
-              LAP {snap.lap}/{snap.totalLaps}
+              {multiplayer ? `CAR #${multiplayer.carIndex + 1} · ` : ''}STAGE{' '}
+              {Math.round(snap.progressPct)}%
             </span>
             <strong>{formatLapTime(snap.lapTimeMs)}</strong>
             {snap.bestLapMs !== null && (
               <span className="race-best-lap">BEST {formatLapTime(snap.bestLapMs)}</span>
             )}
           </div>
+          {!multiplayer && (
+            <button
+              type="button"
+              className={`race-chip-btn ${seedPopoverOpen ? 'open' : ''}`}
+              data-skip-autofs="true"
+              onClick={() => {
+                setSeedDraft(seed);
+                setSeedPopoverOpen((v) => !v);
+                setSmoothPopoverOpen(false);
+              }}
+            >
+              Seed: {seed} ▾
+            </button>
+          )}
+          {multiplayer && (
+            <>
+              <button
+                type="button"
+                className={`race-chip-btn ${chatOpen ? 'open' : ''}`}
+                data-skip-autofs="true"
+                onClick={() => setChatOpen((v) => !v)}
+              >
+                Chat ({multiplayer.lobby.chat.length})
+              </button>
+              {multiplayer.lobby.hostPlayerId === multiplayer.selfPlayerId && (
+                <button
+                  type="button"
+                  className="race-chip-btn"
+                  data-skip-autofs="true"
+                  onClick={multiplayer.onReturnToLobby}
+                >
+                  Back to Lobby
+                </button>
+              )}
+            </>
+          )}
         </div>
 
         <div className="race-top-right">
@@ -402,6 +562,14 @@ export function RaceHostView({ onNavigate }: RaceHostViewProps) {
             onClick={() => void toggleLocalGyro()}
           >
             {gyroEnabled ? 'Gyro Wheel ON' : 'Gyro Wheel'}
+          </button>
+          <button
+            type="button"
+            className={`race-chip-btn ${smoothPopoverOpen ? 'open' : ''}`}
+            data-skip-autofs="true"
+            onClick={() => setSmoothPopoverOpen((v) => !v)}
+          >
+            {smoothing === 0 ? 'Smooth Off ▾' : `Smooth ${smoothing}% ▾`}
           </button>
           {gyroEnabled && (
             <button
@@ -437,6 +605,161 @@ export function RaceHostView({ onNavigate }: RaceHostViewProps) {
           </button>
         </div>
       </header>
+
+      {/* Stage Seed Popover */}
+      {!multiplayer && seedPopoverOpen && (
+        <>
+          <div
+            className="nav-popover-backdrop"
+            onClick={() => setSeedPopoverOpen(false)}
+          />
+          <div
+            className="nav-popover-card race-seed-popover"
+            role="dialog"
+            aria-label="Rally stage seed"
+          >
+            <div className="nav-popover-header">
+              <span>
+                Rally Stage · {stageInfo.lengthKm.toFixed(1)} km · ±
+                {Math.round(stageInfo.elevSpanM * 0.5)} m
+              </span>
+              <button
+                type="button"
+                className="nav-pop-close"
+                onClick={() => setSeedPopoverOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="race-seed-row">
+              <input
+                type="text"
+                className="ui-input"
+                data-skip-autofs="true"
+                value={seedDraft}
+                maxLength={24}
+                placeholder="RALLY-01"
+                onChange={(e) => setSeedDraft(e.target.value.toUpperCase())}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') applySeed(seedDraft);
+                }}
+              />
+              <button
+                type="button"
+                className="ui-btn primary"
+                data-skip-autofs="true"
+                onClick={() => applySeed(seedDraft)}
+              >
+                Apply
+              </button>
+            </div>
+            <button
+              type="button"
+              className="ui-btn"
+              data-skip-autofs="true"
+              onClick={() => applySeed(generateRandomRaceSeed())}
+            >
+              Random Stage
+            </button>
+          </div>
+        </>
+      )}
+
+      {/* Multiplayer Floating In-Race Chat */}
+      {multiplayer && chatOpen && (
+        <aside className="mp-floating-chat">
+          <div className="nav-popover-header">
+            <span>Crew Chat</span>
+            <button
+              type="button"
+              className="nav-pop-close"
+              onClick={() => setChatOpen(false)}
+            >
+              ✕
+            </button>
+          </div>
+          <div className="mp-chat-log">
+            {multiplayer.lobby.chat.map((m: MpChatMessage) => (
+              <div key={m.id} className={`mp-chat-line ${m.system ? 'system' : ''}`}>
+                <strong>{m.nickname}:</strong> <span>{m.text}</span>
+              </div>
+            ))}
+          </div>
+          <form
+            className="mp-chat-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const text = chatDraft.trim();
+              if (!text) return;
+              multiplayer.onSendChat(text);
+              setChatDraft('');
+            }}
+          >
+            <input
+              type="text"
+              className="ui-input"
+              data-skip-autofs="true"
+              value={chatDraft}
+              maxLength={200}
+              placeholder="Send message…"
+              onChange={(e) => setChatDraft(e.target.value)}
+            />
+            <button type="submit" className="ui-btn primary" data-skip-autofs="true">
+              Send
+            </button>
+          </form>
+        </aside>
+      )}
+
+      {/* Gyro Smoother Popover */}
+      {smoothPopoverOpen && (
+        <>
+          <div
+            className="nav-popover-backdrop"
+            onClick={() => setSmoothPopoverOpen(false)}
+          />
+          <div
+            className="nav-popover-card race-smooth-popover"
+            role="dialog"
+            aria-label="Gyro smoother"
+          >
+            <div className="nav-popover-header">
+              <span>Gyro Smoother · {smoothing === 0 ? 'Off' : `${smoothing}%`}</span>
+              <button
+                type="button"
+                className="nav-pop-close"
+                onClick={() => setSmoothPopoverOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="smoother-presets">
+              {SMOOTHING_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  data-skip-autofs="true"
+                  className={`preset-btn ${smoothing === preset ? 'active' : ''}`}
+                  onClick={() => handleSmoothingChange(preset)}
+                >
+                  {preset === 0 ? 'Off' : `${preset}%`}
+                </button>
+              ))}
+            </div>
+            <input
+              type="range"
+              className="lens-range"
+              data-skip-autofs="true"
+              min={MIN_SMOOTHING}
+              max={MAX_SMOOTHING}
+              step={1}
+              value={smoothing}
+              aria-label="Gyroscope smoothing percentage"
+              onChange={(e) => handleSmoothingChange(Number(e.target.value))}
+            />
+          </div>
+        </>
+      )}
 
       {/* Alerts (Grind / Off-track / Gyro hint / Race finished) */}
       <div className="race-alert-stack">
@@ -664,12 +987,41 @@ export function RaceHostView({ onNavigate }: RaceHostViewProps) {
               )}
               <a
                 className="ui-btn link-btn"
-                href={`/race?role=navigator&room=${roomId}`}
+                href={`/race?role=navigator&room=${roomId}&seed=${encodeURIComponent(seed)}`}
                 target="_blank"
                 rel="noreferrer"
               >
                 Open Local
               </a>
+            </div>
+
+            <div className="panel-section">
+              <div className="lens-header-row">
+                <h3>Gyro Smoother</h3>
+                <span className="pill info">{smoothing === 0 ? 'Off (Raw)' : `${smoothing}%`}</span>
+              </div>
+              <input
+                type="range"
+                className="lens-range"
+                min={MIN_SMOOTHING}
+                max={MAX_SMOOTHING}
+                step={1}
+                value={smoothing}
+                aria-label="Gyroscope smoothing percentage"
+                onChange={(e) => handleSmoothingChange(Number(e.target.value))}
+              />
+              <div className="smoother-presets">
+                {SMOOTHING_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className={`preset-btn ${smoothing === preset ? 'active' : ''}`}
+                    onClick={() => handleSmoothingChange(preset)}
+                  >
+                    {preset === 0 ? 'Off' : `${preset}%`}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="status-grid">

@@ -1,4 +1,5 @@
-export const TOTAL_LAPS = 3;
+export const TOTAL_LAPS = 1;
+export const DEFAULT_RACE_SEED = 'RALLY-01';
 export const IDLE_RPM = 950;
 export const REDLINE_RPM = 7800;
 export const LIMITER_RPM = 8150;

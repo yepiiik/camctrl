@@ -29,7 +29,7 @@ const GEAR_TORQUE_MULT: Readonly<Record<number, number>> = {
   [3]: 1.44,
   [4]: 1.14,
   [5]: 0.98,
-  [6]: 0.90,
+  [6]: 0.9,
 };
 
 const MAX_DRIVE_FORCE = 9800;
@@ -54,11 +54,15 @@ export interface CarInputState {
   gas: number;
   brake: number;
   clutch: number;
+  /** When true, bypasses internal steering ramp so gyro smoothing controls response directly */
+  directSteer?: boolean;
 }
 
 export interface RacePhysicsSnapshot {
   position: { x: number; y: number; z: number };
   yaw: number;
+  /** Visual pitch aligning chassis with road grade (negative = nose up for uphill) */
+  roadPitchRad: number;
   speedMs: number;
   speedKmh: number;
   forwardSpeedMs: number;
@@ -79,6 +83,7 @@ export interface RacePhysicsSnapshot {
   totalLaps: number;
   lapTimeMs: number;
   bestLapMs: number | null;
+  progressPct: number;
   raceFinished: boolean;
   nextCheckpoint: number;
 }
@@ -93,7 +98,6 @@ function quatToYaw(q: { x: number; y: number; z: number; w: number }): number {
 }
 
 function torqueCurve(rpm: number): number {
-  // Smooth sporty naturally-aspirated curve peaking around 5,600 RPM
   if (rpm < 1500) return 0.62 + 0.2 * ((rpm - IDLE_RPM) / Math.max(1500 - IDLE_RPM, 1));
   if (rpm < 5600) return 0.82 + 0.18 * ((rpm - 1500) / (5600 - 1500));
   if (rpm <= REDLINE_RPM) return 1.0 - 0.14 * ((rpm - 5600) / (REDLINE_RPM - 5600));
@@ -101,14 +105,26 @@ function torqueCurve(rpm: number): number {
   return 0;
 }
 
+interface RivalBodyEntry {
+  body: RAPIER.RigidBody;
+  colliderHandle: number;
+  targetPos: { x: number; y: number; z: number };
+  targetVel: { x: number; y: number; z: number };
+  targetYaw: number;
+  updatedAt: number;
+}
+
 export class RacePhysicsWorld {
   private readonly track: RaceTrackData;
+  private readonly spawnSlotIndex: number;
   private readonly world: RAPIER.World;
   private readonly eventQueue: RAPIER.EventQueue;
   private readonly carBody: RAPIER.RigidBody;
   private readonly carColliderHandle: number;
   private readonly gateHandleToIndex = new Map<number, number>();
   private readonly barrierHandles = new Set<number>();
+  private readonly rivalCars = new Map<number, RivalBodyEntry>();
+  private readonly rivalColliderHandles = new Set<number>();
 
   private accumulator = 0;
   private gear = 1;
@@ -119,10 +135,13 @@ export class RacePhysicsWorld {
   private smoothedSteer = 0;
   private chassisRollRad = 0;
   private chassisPitchRad = 0;
+  private roadPitchRad = 0;
   private lastForwardSpeedMs = 0;
+  private verticalVel = 0;
   private curbIntensity = 0;
   private offTrack = false;
   private onCurb = false;
+  private progressPct = 0;
 
   // Lap timing & checkpoint progression
   private lap = 1;
@@ -134,58 +153,53 @@ export class RacePhysicsWorld {
   private lastYaw = 0;
   private disposed = false;
 
-  constructor(track: RaceTrackData) {
+  constructor(track: RaceTrackData, spawnSlotIndex = 0) {
     this.track = track;
-    this.world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+    this.spawnSlotIndex = Math.max(0, Math.min(3, Math.floor(spawnSlotIndex)));
+    // Gravity is handled vertically against the smooth interpolated 3D road spline
+    // so the car drives cleanly across the entire 3x3 km rally stage with zero polygon seams.
+    this.world = new RAPIER.World({ x: 0, y: 0, z: 0 });
     this.eventQueue = new RAPIER.EventQueue(true);
 
-    // Infinite-like flat ground slab
-    const groundBody = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
-    const groundCollider = RAPIER.ColliderDesc.cuboid(420, 0.5, 420)
-      .setTranslation(0, -0.5, 0)
-      .setFriction(0.0)
-      .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
-      .setRestitution(0.0);
-    this.world.createCollider(groundCollider, groundBody);
-
-    // Inner & outer guardrail barrier colliders
+    // 3D inner & outer barrier colliders with generous vertical height for slopes
     for (const seg of track.barriers) {
       const q = yawToQuat(seg.yaw);
       const bBody = this.world.createRigidBody(
         RAPIER.RigidBodyDesc.fixed()
-          .setTranslation(seg.center.x, 1.0, seg.center.z)
+          .setTranslation(seg.center.x, seg.center.y + 1.1, seg.center.z)
           .setRotation(q)
       );
-      const bCollider = RAPIER.ColliderDesc.cuboid(0.35, 1.25, seg.length * 0.5)
-        .setFriction(0.08)
-        .setRestitution(0.28)
+      const bCollider = RAPIER.ColliderDesc.cuboid(0.4, 2.2, seg.length * 0.5)
+        .setFriction(0.05)
+        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setRestitution(0.26)
         .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS);
       const col = this.world.createCollider(bCollider, bBody);
       this.barrierHandles.add(col.handle);
     }
 
-    // Checkpoint & Start/Finish sensor gates
+    // 3D checkpoint & Start/Finish sensor gates
     for (const gate of track.gates) {
       const q = yawToQuat(gate.yaw);
       const gBody = this.world.createRigidBody(
         RAPIER.RigidBodyDesc.fixed()
-          .setTranslation(gate.center.x, 1.5, gate.center.z)
+          .setTranslation(gate.center.x, gate.center.y + 1.8, gate.center.z)
           .setRotation(q)
       );
-      const gCollider = RAPIER.ColliderDesc.cuboid(gate.halfWidth, 2.5, 0.9)
+      const gCollider = RAPIER.ColliderDesc.cuboid(gate.halfWidth, 3.5, 1.2)
         .setSensor(true)
         .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS);
       const col = this.world.createCollider(gCollider, gBody);
       this.gateHandleToIndex.set(col.handle, gate.index);
     }
 
-    // Dynamic CCD player car body (yaw rotation only; roll/pitch are visually animated)
-    const startFrame = track.frames[0];
-    const startYaw = Math.atan2(startFrame.tangent.x, startFrame.tangent.z);
-    this.lastYaw = startYaw;
+    // Dynamic CCD player rally car body placed on staggered 2x2 starting grid
+    const spawn = this.computeGridSpawn();
+    this.lastYaw = spawn.yaw;
+    this.roadPitchRad = -Math.atan(spawn.grade);
     const carDesc = RAPIER.RigidBodyDesc.dynamic()
-      .setTranslation(startFrame.position.x, CAR_SPAWN_Y, startFrame.position.z)
-      .setRotation(yawToQuat(startYaw))
+      .setTranslation(spawn.x, spawn.y, spawn.z)
+      .setRotation(yawToQuat(spawn.yaw))
       .setCcdEnabled(true)
       .enabledRotations(false, true, false)
       .enabledTranslations(true, true, true)
@@ -201,10 +215,98 @@ export class RacePhysicsWorld {
     )
       .setMass(CAR_MASS)
       .setFriction(0.0)
+      .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Min)
       .setRestitution(0.18)
       .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS);
     const carCollider = this.world.createCollider(carColliderDesc, this.carBody);
     this.carColliderHandle = carCollider.handle;
+  }
+
+  private computeGridSpawn(): { x: number; y: number; z: number; yaw: number; grade: number } {
+    const startFrame = this.track.frames[0];
+    if (this.spawnSlotIndex === 0) {
+      return {
+        x: startFrame.position.x,
+        y: startFrame.position.y + CAR_SPAWN_Y,
+        z: startFrame.position.z,
+        yaw: Math.atan2(startFrame.tangent.x, startFrame.tangent.z),
+        grade: startFrame.grade,
+      };
+    }
+    // Staggered 2x2 grid back along the loop by 7.5 m per slot and +-2.4 m laterally
+    const backMeters = this.spawnSlotIndex * 7.5;
+    const frameSpacing = this.track.length / this.track.frames.length;
+    const backFrames = Math.round(backMeters / Math.max(frameSpacing, 0.5));
+    const idx =
+      (this.track.frames.length - (backFrames % this.track.frames.length)) %
+      this.track.frames.length;
+    const f = this.track.frames[idx];
+    const latOffset = this.spawnSlotIndex % 2 === 0 ? -2.4 : 2.4;
+    return {
+      x: f.position.x + f.right.x * latOffset,
+      y: f.position.y + CAR_SPAWN_Y,
+      z: f.position.z + f.right.z * latOffset,
+      yaw: Math.atan2(f.tangent.x, f.tangent.z),
+      grade: f.grade,
+    };
+  }
+
+  public syncRivalCars(
+    poses: ReadonlyArray<{
+      carIndex: number;
+      position: [number, number, number];
+      velocity: [number, number, number];
+      yaw: number;
+    }>,
+    selfCarIndex: number
+  ): void {
+    const activeIds = new Set<number>();
+    const now = performance.now();
+
+    for (const pose of poses) {
+      if (pose.carIndex === selfCarIndex) continue;
+      activeIds.add(pose.carIndex);
+      const existing = this.rivalCars.get(pose.carIndex);
+      if (existing) {
+        existing.targetPos = { x: pose.position[0], y: pose.position[1], z: pose.position[2] };
+        existing.targetVel = { x: pose.velocity[0], y: pose.velocity[1], z: pose.velocity[2] };
+        existing.targetYaw = pose.yaw;
+        existing.updatedAt = now;
+      } else {
+        const rBody = this.world.createRigidBody(
+          RAPIER.RigidBodyDesc.kinematicPositionBased()
+            .setTranslation(pose.position[0], pose.position[1], pose.position[2])
+            .setRotation(yawToQuat(pose.yaw))
+        );
+        const rCol = RAPIER.ColliderDesc.roundCuboid(
+          CAR_HALF_WIDTH,
+          CAR_HALF_HEIGHT,
+          CAR_HALF_LENGTH,
+          0.15
+        )
+          .setFriction(0.05)
+          .setRestitution(0.32)
+          .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS);
+        const col = this.world.createCollider(rCol, rBody);
+        this.rivalColliderHandles.add(col.handle);
+        this.rivalCars.set(pose.carIndex, {
+          body: rBody,
+          colliderHandle: col.handle,
+          targetPos: { x: pose.position[0], y: pose.position[1], z: pose.position[2] },
+          targetVel: { x: pose.velocity[0], y: pose.velocity[1], z: pose.velocity[2] },
+          targetYaw: pose.yaw,
+          updatedAt: now,
+        });
+      }
+    }
+
+    for (const [id, entry] of this.rivalCars.entries()) {
+      if (!activeIds.has(id)) {
+        this.rivalColliderHandles.delete(entry.colliderHandle);
+        this.world.removeRigidBody(entry.body);
+        this.rivalCars.delete(id);
+      }
+    }
   }
 
   public getGear(): number {
@@ -237,32 +339,37 @@ export class RacePhysicsWorld {
     const p = this.carBody.translation();
     const prox = this.track.sampleProximity(p.x, p.z);
     const yaw = Math.atan2(prox.tangent.x, prox.tangent.z);
-    this.carBody.setTranslation({ x: prox.closestPoint.x, y: CAR_SPAWN_Y, z: prox.closestPoint.z }, true);
+    this.carBody.setTranslation(
+      { x: prox.closestPoint.x, y: prox.roadY + CAR_SPAWN_Y, z: prox.closestPoint.z },
+      true
+    );
     this.carBody.setRotation(yawToQuat(yaw), true);
     this.carBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
     this.carBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
     this.gear = 1;
     this.rpm = IDLE_RPM;
+    this.smoothedSteer = 0;
+    this.verticalVel = 0;
     this.lastForwardSpeedMs = 0;
     this.chassisRollRad = 0;
     this.chassisPitchRad = 0;
+    this.roadPitchRad = -Math.atan(prox.grade);
     this.impactTrauma = 0;
     this.grindTimer = 0;
     this.lastYaw = yaw;
+    this.progressPct = prox.progressPct;
   }
 
   public restartRace(): void {
-    const startFrame = this.track.frames[0];
-    const startYaw = Math.atan2(startFrame.tangent.x, startFrame.tangent.z);
-    this.carBody.setTranslation(
-      { x: startFrame.position.x, y: CAR_SPAWN_Y, z: startFrame.position.z },
-      true
-    );
-    this.carBody.setRotation(yawToQuat(startYaw), true);
+    const spawn = this.computeGridSpawn();
+    this.carBody.setTranslation({ x: spawn.x, y: spawn.y, z: spawn.z }, true);
+    this.carBody.setRotation(yawToQuat(spawn.yaw), true);
     this.carBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
     this.carBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
     this.gear = 1;
     this.rpm = IDLE_RPM;
+    this.smoothedSteer = 0;
+    this.verticalVel = 0;
     this.lap = 1;
     this.nextCheckpoint = 1;
     this.lapTimeMs = 0;
@@ -272,9 +379,11 @@ export class RacePhysicsWorld {
     this.lastForwardSpeedMs = 0;
     this.chassisRollRad = 0;
     this.chassisPitchRad = 0;
+    this.roadPitchRad = -Math.atan(spawn.grade);
     this.impactTrauma = 0;
     this.grindTimer = 0;
-    this.lastYaw = startYaw;
+    this.lastYaw = spawn.yaw;
+    this.progressPct = 0;
   }
 
   public step(deltaSeconds: number, input: CarInputState): RacePhysicsSnapshot {
@@ -306,8 +415,12 @@ export class RacePhysicsWorld {
       this.impactTrauma = Math.max(0, this.impactTrauma - dt * 2.2);
     }
 
-    // Smooth steering response so keyboard and gyro both feel weighty
-    this.smoothedSteer += (steerInput - this.smoothedSteer) * Math.min(1, dt * 11);
+    // Smooth steering response for keyboard/buttons; bypass when gyro smoother owns the ramp
+    if (input.directSteer) {
+      this.smoothedSteer = steerInput;
+    } else {
+      this.smoothedSteer += (steerInput - this.smoothedSteer) * Math.min(1, dt * 11);
+    }
 
     const pos = this.carBody.translation();
     const rot = this.carBody.rotation();
@@ -333,11 +446,16 @@ export class RacePhysicsWorld {
       this.lapTimeMs += dt * 1000;
     }
 
-    // Track surface query
+    // 3D track surface & elevation query
     const prox = this.track.sampleProximity(pos.x, pos.z);
     this.onCurb = prox.onCurb;
     this.offTrack = prox.offTrack;
+    this.progressPct = prox.progressPct;
     this.curbIntensity = prox.onCurb && speedKmh > 12 ? Math.min(1, speedKmh / 90) : 0;
+
+    // Align chassis pitch smoothly with road slope (car faces +Z, so negative X rotation tilts nose UP)
+    const targetRoadPitch = -Math.atan(prox.grade);
+    this.roadPitchRad += (targetRoadPitch - this.roadPitchRad) * Math.min(1, dt * 10);
 
     // Drivetrain: clutch engagement & RPM coupling
     const gearTopKmh = GEAR_TOP_SPEED_KMH[this.gear] ?? 0;
@@ -360,9 +478,7 @@ export class RacePhysicsWorld {
 
     const freeRpm = IDLE_RPM + gas * (LIMITER_RPM - IDLE_RPM);
     const targetRpm =
-      this.gear === 0
-        ? freeRpm
-        : wheelRpm * coupling + freeRpm * (1 - coupling);
+      this.gear === 0 ? freeRpm : wheelRpm * coupling + freeRpm * (1 - coupling);
     const rpmRate = targetRpm > this.rpm ? 9.5 : 5.2;
     this.rpm += (targetRpm - this.rpm) * Math.min(1, dt * rpmRate);
     this.rpm = Math.max(IDLE_RPM, Math.min(LIMITER_RPM, this.rpm));
@@ -372,9 +488,10 @@ export class RacePhysicsWorld {
     if (this.gear !== 0 && gearDir !== 0) {
       const torqueMult = GEAR_TORQUE_MULT[this.gear] ?? 0;
       const curve = torqueCurve(this.rpm);
-      // Bogging penalty: high gear at very low RPM delivers sluggish torque
       const bogPenalty =
-        this.gear >= 3 && this.rpm < 2200 ? 0.35 + 0.65 * ((this.rpm - IDLE_RPM) / (2200 - IDLE_RPM)) : 1;
+        this.gear >= 3 && this.rpm < 2200
+          ? 0.35 + 0.65 * ((this.rpm - IDLE_RPM) / (2200 - IDLE_RPM))
+          : 1;
       const engage = 1 - clutch;
 
       if (gas > 0.02) {
@@ -383,14 +500,13 @@ export class RacePhysicsWorld {
           4750 * torqueMult * curve * Math.max(0.25, bogPenalty)
         );
         driveForce = gearDir * gas * engage * rawForce;
-        // Hard speed limiter at gear top speed
         if (forwardSpeedMs * gearDir * 3.6 >= gearTopKmh) {
           driveForce = 0;
         }
       } else {
-        // Engine braking proportional to RPM and engagement
         const engineBrake = ((this.rpm - IDLE_RPM) / REDLINE_RPM) * 1450 * torqueMult * engage;
-        driveForce = -Math.sign(forwardSpeedMs) * Math.min(Math.abs(forwardSpeedMs) * 1200, engineBrake);
+        driveForce =
+          -Math.sign(forwardSpeedMs) * Math.min(Math.abs(forwardSpeedMs) * 1200, engineBrake);
       }
     }
 
@@ -400,16 +516,17 @@ export class RacePhysicsWorld {
       brakeForce = -Math.sign(forwardSpeedMs) * brake * 18500;
     }
 
-    // Aerodynamic drag + realistic rolling resistance + off-track gravel drag
+    // Slope gravity along road grade + aerodynamic drag + rolling resistance + off-track drag
+    const slopeForce = -CAR_MASS * 9.81 * prox.grade;
     const aeroDrag = -forwardSpeedMs * Math.abs(forwardSpeedMs) * 0.58;
     const asphaltRoll = -180 * Math.tanh(forwardSpeedMs * 2);
     const offTrackDrag = this.offTrack ? -forwardSpeedMs * 380 : 0;
     const rollRes = asphaltRoll + offTrackDrag;
-    const totalFwdForce = driveForce + brakeForce + aeroDrag + rollRes;
+    const totalFwdForce = driveForce + brakeForce + slopeForce + aeroDrag + rollRes;
 
-    // Lateral tire grip (lower off-track & slightly reduced at high speed for fun slip)
-    const gripFactor = this.offTrack ? 4.2 : 9.8;
-    const maxLatForce = CAR_MASS * (this.offTrack ? 12 : 24);
+    // Rally gravel lateral tire grip (looser and more playful than tarmac)
+    const gripFactor = this.offTrack ? 3.8 : 7.8;
+    const maxLatForce = CAR_MASS * (this.offTrack ? 11 : 21);
     const rawLatForce = -lateralSpeedMs * CAR_MASS * gripFactor;
     const totalLatForce = Math.max(-maxLatForce, Math.min(maxLatForce, rawLatForce));
 
@@ -417,15 +534,43 @@ export class RacePhysicsWorld {
     const worldFz = fwdZ * totalFwdForce + rightZ * totalLatForce;
     this.carBody.addForce({ x: worldFx, y: 0, z: worldFz }, true);
 
+    // Vertical contact & blind-crest hop over sharp hilltops
+    const groundCarY = prox.roadY + CAR_SPAWN_Y;
+    const roadFollowVy = forwardSpeedMs * prox.grade;
+    this.verticalVel -= 9.81 * dt;
+    let nextY = pos.y + this.verticalVel * dt;
+    if (nextY <= groundCarY) {
+      nextY = groundCarY;
+      this.verticalVel = roadFollowVy;
+    }
+    const targetVy = (nextY - pos.y) / dt;
+    this.carBody.setLinvel({ x: vel.x, y: targetVy, z: vel.z }, true);
+
     // Steering yaw velocity (speed-sensitive; reverses direction when rolling backward)
     const speedFactor = Math.min(1, speedMs / 5.5);
     const highSpeedTaper = 1 / (1 + speedMs * 0.022);
     const dirSign = forwardSpeedMs >= -0.25 ? 1 : -1;
-    // Positive steer (+1 right) -> negative yaw around +Y (since yaw = atan2(fwdX, fwdZ))
     const targetYawRate = -this.smoothedSteer * 1.68 * speedFactor * highSpeedTaper * dirSign;
     const curAngVel = this.carBody.angvel();
     const nextYawRate = curAngVel.y + (targetYawRate - curAngVel.y) * Math.min(1, dt * 10);
     this.carBody.setAngvel({ x: 0, y: nextYawRate, z: 0 }, true);
+
+    // Advance kinematic rival car colliders for physical car-to-car collisions (4.B)
+    const nowPerf = performance.now();
+    for (const r of this.rivalCars.values()) {
+      const age = Math.min(0.25, Math.max(0, (nowPerf - r.updatedAt) / 1000));
+      const tx = r.targetPos.x + r.targetVel.x * age;
+      const ty = r.targetPos.y;
+      const tz = r.targetPos.z + r.targetVel.z * age;
+      const cur = r.body.translation();
+      const lerpAmt = Math.min(1, dt * 25);
+      r.body.setNextKinematicTranslation({
+        x: cur.x + (tx - cur.x) * lerpAmt,
+        y: cur.y + (ty - cur.y) * lerpAmt,
+        z: cur.z + (tz - cur.z) * lerpAmt,
+      });
+      r.body.setNextKinematicRotation(yawToQuat(r.targetYaw));
+    }
 
     // Step Rapier world & process sensor/collision events
     this.world.step(this.eventQueue);
@@ -443,6 +588,8 @@ export class RacePhysicsWorld {
       const gateIdx = this.gateHandleToIndex.get(otherHandle);
       if (gateIdx !== undefined) {
         this.handleCheckpointHit(gateIdx);
+      } else if (this.rivalColliderHandles.has(otherHandle)) {
+        this.impactTrauma = Math.min(1, this.impactTrauma + 0.45);
       } else if (this.barrierHandles.has(otherHandle)) {
         const hitStrength = Math.min(1, speedKmh / 95);
         if (hitStrength > 0.12) {
@@ -451,7 +598,6 @@ export class RacePhysicsWorld {
       }
     });
 
-    // Clear accumulated forces for next fixed step
     this.carBody.resetForces(true);
 
     // Visual chassis roll & pitch springs
@@ -468,7 +614,6 @@ export class RacePhysicsWorld {
     if (this.raceFinished) return;
     if (gateIdx === this.nextCheckpoint) {
       if (gateIdx === 0) {
-        // Completed a lap!
         if (this.lapTimeMs > 2000) {
           if (this.bestLapMs === null || this.lapTimeMs < this.bestLapMs) {
             this.bestLapMs = this.lapTimeMs;
@@ -500,6 +645,7 @@ export class RacePhysicsWorld {
     return {
       position: { x: pos.x, y: pos.y, z: pos.z },
       yaw,
+      roadPitchRad: this.roadPitchRad,
       speedMs,
       speedKmh: speedMs * 3.6,
       forwardSpeedMs,
@@ -520,6 +666,7 @@ export class RacePhysicsWorld {
       totalLaps: TOTAL_LAPS,
       lapTimeMs: this.lapTimeMs,
       bestLapMs: this.bestLapMs,
+      progressPct: this.progressPct,
       raceFinished: this.raceFinished,
       nextCheckpoint: this.nextCheckpoint,
     };

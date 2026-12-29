@@ -2,10 +2,11 @@ import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { HostView } from './components/HostView.tsx';
 import { LandingPage } from './components/LandingPage.tsx';
 import { NavigatorView } from './components/NavigatorView.tsx';
+import { MapGyroRemoteView } from './race/MapGyroRemoteView.tsx';
 import { RaceControllerView } from './race/RaceControllerView.tsx';
 
-const RaceHostView = lazy(() =>
-  import('./race/RaceHostView.tsx').then((m) => ({ default: m.RaceHostView }))
+const RaceMultiplayerRoot = lazy(() =>
+  import('./race/RaceMultiplayerRoot.tsx').then((m) => ({ default: m.RaceMultiplayerRoot }))
 );
 
 function normalizePathname(raw: string): string {
@@ -43,15 +44,18 @@ export function App() {
     if (role === 'navigator') {
       return <RaceControllerView roomId={room} />;
     }
+    if (role === 'map-gyro') {
+      return <MapGyroRemoteView roomId={room} />;
+    }
     return (
       <Suspense
         fallback={
           <div className="race-loading-overlay">
-            <div className="race-loading-card">Loading Racing Cockpit…</div>
+            <div className="race-loading-card">Loading Rally Paddock…</div>
           </div>
         }
       >
-        <RaceHostView onNavigate={navigate} />
+        <RaceMultiplayerRoot onNavigate={navigate} />
       </Suspense>
     );
   }

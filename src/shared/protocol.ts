@@ -13,6 +13,76 @@ export interface NetworkInfoResponse {
 
 export type PeerRole = 'host' | 'navigator';
 
+export const MAX_LOBBY_CARS = 4;
+export type CrewRole = 'driver' | 'support';
+export type LobbyPhase = 'staging' | 'countdown' | 'racing';
+
+export interface MpPlayerInfo {
+  id: string;
+  nickname: string;
+  carIndex: number | null;
+  role: CrewRole | null;
+  ready: boolean;
+}
+
+export interface MpLobbySummary {
+  lobbyId: string;
+  name: string;
+  seed: string;
+  phase: LobbyPhase;
+  playerCount: number;
+  maxPlayers: number;
+  hostNickname: string;
+}
+
+export interface MpChatMessage {
+  id: string;
+  ts: number;
+  senderId: string;
+  nickname: string;
+  text: string;
+  system?: boolean;
+}
+
+export interface MpMapPin {
+  id: string;
+  label: string;
+  position: [number, number, number];
+  createdAt: number;
+}
+
+export interface MpCarPose {
+  carIndex: number;
+  ts: number;
+  position: [number, number, number];
+  velocity: [number, number, number];
+  yaw: number;
+  roadPitchRad: number;
+  chassisRollRad: number;
+  chassisPitchRad: number;
+  steerAngle: number;
+  forwardSpeedMs: number;
+  speedKmh: number;
+  gear: number;
+  rpm: number;
+  braking: boolean;
+  progressPct: number;
+  finished: boolean;
+  finishTimeMs: number | null;
+}
+
+export interface MpLobbyState {
+  lobbyId: string;
+  name: string;
+  seed: string;
+  phase: LobbyPhase;
+  hostPlayerId: string;
+  countdownEndsAt: number | null;
+  raceStartedAt: number | null;
+  players: MpPlayerInfo[];
+  chat: MpChatMessage[];
+}
+
 export type ClientSignalMessage =
   | { type: 'join-room'; roomId: string; role: PeerRole }
   | { type: 'webrtc-offer'; roomId: string; sdp: RTCSessionDescriptionInit }
@@ -22,7 +92,23 @@ export type ClientSignalMessage =
   | { type: 'relay-host-camera'; roomId: string; packet: HostCameraPacket }
   | { type: 'relay-control'; roomId: string; packet: ControlPacket }
   | { type: 'relay-race-input'; roomId: string; packet: RaceInputPacket }
-  | { type: 'relay-race-telemetry'; roomId: string; packet: RaceTelemetryPacket };
+  | { type: 'relay-race-telemetry'; roomId: string; packet: RaceTelemetryPacket }
+  | { type: 'mp-hello'; nickname: string }
+  | { type: 'mp-list-lobbies' }
+  | { type: 'mp-create-lobby'; name: string; seed: string }
+  | { type: 'mp-join-lobby'; lobbyId: string }
+  | { type: 'mp-leave-lobby' }
+  | { type: 'mp-select-slot'; carIndex: number; role: CrewRole }
+  | { type: 'mp-random-slot' }
+  | { type: 'mp-set-ready'; ready: boolean }
+  | { type: 'mp-force-start' }
+  | { type: 'mp-set-seed'; seed: string }
+  | { type: 'mp-return-to-lobby' }
+  | { type: 'mp-chat'; text: string }
+  | { type: 'mp-car-pose'; pose: MpCarPose }
+  | { type: 'mp-pin-add'; position: [number, number, number] }
+  | { type: 'mp-pin-remove'; pinId: string }
+  | { type: 'mp-pin-clear' };
 
 export type ServerSignalMessage =
   | { type: 'room-joined'; roomId: string; role: PeerRole; peerConnected: boolean }
@@ -36,6 +122,13 @@ export type ServerSignalMessage =
   | { type: 'relay-control'; packet: ControlPacket }
   | { type: 'relay-race-input'; packet: RaceInputPacket }
   | { type: 'relay-race-telemetry'; packet: RaceTelemetryPacket }
+  | { type: 'mp-welcome'; playerId: string; nickname: string }
+  | { type: 'mp-lobbies-list'; lobbies: MpLobbySummary[] }
+  | { type: 'mp-lobby-state'; lobby: MpLobbyState | null }
+  | { type: 'mp-chat-message'; message: MpChatMessage }
+  | { type: 'mp-car-poses'; poses: MpCarPose[] }
+  | { type: 'mp-pins-state'; carIndex: number; pins: MpMapPin[] }
+  | { type: 'mp-notice'; message: string }
   | { type: 'error'; message: string };
 
 export type TrackingMode =
@@ -180,6 +273,7 @@ export type ControlPacket =
   | { type: 'recenter' }
   | { type: 'race-shift'; delta: 1 | -1; clutch?: number }
   | { type: 'race-reset-car' }
+  | { type: 'set-race-seed'; seed: string }
   | { type: 'ping'; ts: number }
   | { type: 'pong'; ts: number };
 
@@ -213,4 +307,6 @@ export interface RaceTelemetryPacket {
   totalLaps: number;
   lapTimeMs: number;
   bestLapMs: number | null;
+  progressPct?: number;
+  seed?: string;
 }
