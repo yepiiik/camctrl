@@ -2,10 +2,17 @@ import assert from 'node:assert/strict';
 import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import WebSocket from 'ws';
+import * as THREE from 'three';
 import { getOrCreateCerts } from '../server/certs.ts';
 import { getLocalInterfaces } from '../server/network.ts';
 import { attachSignalingServer } from '../server/signaling.ts';
 import { base64ToUint8Array, uint8ToBase64 } from '../src/lib/sceneUtils.ts';
+import {
+  calibrateGyroQuaternion,
+  extractWheelAndHeadFromQuaternion,
+} from '../src/race/raceGyro.ts';
+import { ensureRapierInit, RacePhysicsWorld } from '../src/race/racePhysics.ts';
+import { buildRaceTrack } from '../src/race/raceTrack.ts';
 import {
   DEFAULT_FOCAL_LENGTH_MM,
   DEFAULT_SMOOTHING,
@@ -20,6 +27,8 @@ import {
   focalLengthToHorizontalFovDeg,
   type HostCameraPacket,
   type NetworkInfoResponse,
+  type RaceInputPacket,
+  type RaceTelemetryPacket,
   type ServerSignalMessage,
 } from '../src/shared/protocol.ts';
 
@@ -251,7 +260,53 @@ async function main(): Promise<void> {
     assert.equal(relayedCam.packet.focalLengthMm, 35);
     assert.equal(relayedCam.packet.snap, true);
     assert.deepEqual(relayedCam.packet.position, [0.5, 2.2, 7.5]);
-    console.log('[PASS] WSS relay-pose, relay-control & relay-host-camera forwarding');
+
+    const sampleRaceInput: RaceInputPacket = {
+      type: 'race-input',
+      seq: 7,
+      ts: Date.now(),
+      gyroActive: true,
+      steer: 0.42,
+      headYaw: -0.25,
+      headPitch: 0.18,
+      gas: 0.9,
+      brake: 0,
+      clutch: 0,
+    };
+    navClient.ws.send(
+      JSON.stringify({ type: 'relay-race-input', roomId: 'TEST01', packet: sampleRaceInput })
+    );
+    const relayedRaceInput = await hostClient.nextMessage((m) => m.type === 'relay-race-input');
+    assert.equal(relayedRaceInput.type, 'relay-race-input');
+    assert.equal(relayedRaceInput.packet.seq, 7);
+    assert.equal(relayedRaceInput.packet.steer, 0.42);
+    assert.equal(relayedRaceInput.packet.headYaw, -0.25);
+    assert.equal(relayedRaceInput.packet.headPitch, 0.18);
+
+    const sampleRaceTel: RaceTelemetryPacket = {
+      type: 'race-telemetry',
+      ts: Date.now(),
+      speedKmh: 112,
+      rpm: 6200,
+      gear: 3,
+      clutch: 0,
+      grinding: false,
+      offTrack: false,
+      lap: 2,
+      totalLaps: 3,
+      lapTimeMs: 42150,
+      bestLapMs: 39800,
+    };
+    hostClient.ws.send(
+      JSON.stringify({ type: 'relay-race-telemetry', roomId: 'TEST01', packet: sampleRaceTel })
+    );
+    const relayedRaceTel = await navClient.nextMessage((m) => m.type === 'relay-race-telemetry');
+    assert.equal(relayedRaceTel.type, 'relay-race-telemetry');
+    assert.equal(relayedRaceTel.packet.speedKmh, 112);
+    assert.equal(relayedRaceTel.packet.gear, 3);
+    console.log(
+      '[PASS] WSS relay-pose, relay-control, relay-host-camera & race input/telemetry forwarding'
+    );
 
     // 5b. Verify base64 scene chunking round-trip on 100,000-byte payload
     const source = new Uint8Array(100_000);
@@ -302,6 +357,173 @@ async function main(): Promise<void> {
       `Expected frame-rate independence: ${twoSmallSteps} vs ${oneBigStep}`
     );
     console.log('[PASS] Movement smoother helpers & frame-rate independence');
+
+    // 8. Verify race gyro quaternion decoupling (wheel roll vs. head-look yaw)
+    const neutralEuler = new THREE.Euler(-0.52, 0, 0, 'YXZ'); // phone held ~30 deg tilted back
+    const neutralQuat = new THREE.Quaternion().setFromEuler(neutralEuler);
+    const calib = calibrateGyroQuaternion([
+      neutralQuat.x,
+      neutralQuat.y,
+      neutralQuat.z,
+      neutralQuat.w,
+    ]);
+    const neutralSample = extractWheelAndHeadFromQuaternion(
+      [neutralQuat.x, neutralQuat.y, neutralQuat.z, neutralQuat.w],
+      calib
+    );
+    assert.equal(neutralSample.steer, 0);
+    assert.equal(neutralSample.headYaw, 0);
+    assert.equal(neutralSample.headPitch, 0);
+
+    // Pure head-look left by 30 deg around world +Y
+    const yawLeftQ = new THREE.Quaternion()
+      .setFromAxisAngle(new THREE.Vector3(0, 1, 0), THREE.MathUtils.degToRad(30))
+      .multiply(neutralQuat);
+    const yawLeftSample = extractWheelAndHeadFromQuaternion(
+      [yawLeftQ.x, yawLeftQ.y, yawLeftQ.z, yawLeftQ.w],
+      calib
+    );
+    assert.ok(yawLeftSample.headYaw > 0.4, `Expected positive headYaw (left), got ${yawLeftSample.headYaw}`);
+    assert.ok(Math.abs(yawLeftSample.steer) < 0.01, `Expected zero steer bleed on head turn, got ${yawLeftSample.steer}`);
+    assert.ok(Math.abs(yawLeftSample.headPitch) < 0.01, `Expected zero headPitch bleed on head turn, got ${yawLeftSample.headPitch}`);
+
+    // Pure steering wheel turn RIGHT (clockwise around phone's screen normal by 25 deg)
+    const screenFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(neutralQuat);
+    const steerRightQ = new THREE.Quaternion()
+      .setFromAxisAngle(screenFwd, THREE.MathUtils.degToRad(25))
+      .multiply(neutralQuat);
+    const steerRightSample = extractWheelAndHeadFromQuaternion(
+      [steerRightQ.x, steerRightQ.y, steerRightQ.z, steerRightQ.w],
+      calib
+    );
+    assert.ok(steerRightSample.steer > 0.35, `Expected positive steer (right), got ${steerRightSample.steer}`);
+    assert.ok(Math.abs(steerRightSample.headYaw) < 0.01, `Expected zero headYaw bleed on wheel roll, got ${steerRightSample.headYaw}`);
+    assert.ok(Math.abs(steerRightSample.headPitch) < 0.01, `Expected zero headPitch bleed on wheel roll, got ${steerRightSample.headPitch}`);
+
+    // Pure head-pitch UP (+25 deg around camera local right axis)
+    const screenRight = new THREE.Vector3(1, 0, 0).applyQuaternion(neutralQuat);
+    const pitchUpQ = new THREE.Quaternion()
+      .setFromAxisAngle(screenRight, THREE.MathUtils.degToRad(25))
+      .multiply(neutralQuat);
+    const pitchUpSample = extractWheelAndHeadFromQuaternion(
+      [pitchUpQ.x, pitchUpQ.y, pitchUpQ.z, pitchUpQ.w],
+      calib
+    );
+    assert.ok(pitchUpSample.headPitch > 0.35, `Expected positive headPitch (up), got ${pitchUpSample.headPitch}`);
+    assert.ok(Math.abs(pitchUpSample.steer) < 0.01, `Expected zero steer bleed on pitch up, got ${pitchUpSample.steer}`);
+    assert.ok(Math.abs(pitchUpSample.headYaw) < 0.01, `Expected zero headYaw bleed on pitch up, got ${pitchUpSample.headYaw}`);
+
+    // Pure head-pitch DOWN (-25 deg around camera local right axis)
+    const pitchDownQ = new THREE.Quaternion()
+      .setFromAxisAngle(screenRight, THREE.MathUtils.degToRad(-25))
+      .multiply(neutralQuat);
+    const pitchDownSample = extractWheelAndHeadFromQuaternion(
+      [pitchDownQ.x, pitchDownQ.y, pitchDownQ.z, pitchDownQ.w],
+      calib
+    );
+    assert.ok(pitchDownSample.headPitch < -0.35, `Expected negative headPitch (down), got ${pitchDownSample.headPitch}`);
+    assert.ok(Math.abs(pitchDownSample.steer) < 0.01, `Expected zero steer bleed on pitch down, got ${pitchDownSample.steer}`);
+    assert.ok(Math.abs(pitchDownSample.headYaw) < 0.01, `Expected zero headYaw bleed on pitch down, got ${pitchDownSample.headYaw}`);
+
+    console.log(
+      `[PASS] Race gyro decoupling (yawLeft headYaw=${yawLeftSample.headYaw.toFixed(2)}; wheelRight steer=${steerRightSample.steer.toFixed(2)}; pitchUp=${pitchUpSample.headPitch.toFixed(2)}; pitchDown=${pitchDownSample.headPitch.toFixed(2)})`
+    );
+
+    // 9. Verify headless Rapier 3D RacePhysicsWorld gearbox + clutch + forward acceleration
+    await ensureRapierInit();
+    const track = buildRaceTrack();
+    const physics = new RacePhysicsWorld(track);
+    try {
+      assert.equal(physics.getGear(), 1);
+      // Launch from standstill in 1st gear with clutch released for 1.0s
+      let snap = physics.getSnapshot();
+      for (let i = 0; i < 60; i++) {
+        snap = physics.step(1 / 60, { steer: 0, gas: 1, brake: 0, clutch: 0 });
+      }
+      assert.ok(
+        snap.speedKmh > 20 && snap.forwardSpeedMs > 5.5,
+        `Expected car to accelerate forward in 1st gear, got speedKmh=${snap.speedKmh.toFixed(1)}`
+      );
+
+      // Attempting 1 -> 2 without clutch must fail and trigger grind
+      const shiftNoClutch = physics.shiftGear(1);
+      assert.equal(shiftNoClutch, false);
+      assert.equal(physics.getGear(), 1);
+      const afterGrind = physics.getSnapshot();
+      assert.equal(afterGrind.grinding, true);
+
+      // Step with clutch pressed, then shift 1 -> 2
+      physics.step(1 / 60, { steer: 0, gas: 0, brake: 0, clutch: 1 });
+      const shiftWithClutch = physics.shiftGear(1);
+      assert.equal(shiftWithClutch, true);
+      assert.equal(physics.getGear(), 2);
+
+      // Verify instant clutch override shifts cleanly 2 -> 3 without a prior step
+      physics.step(1 / 60, { steer: 0, gas: 0, brake: 0, clutch: 0 });
+      const shiftInstantClutch = physics.shiftGear(1, 1);
+      assert.equal(shiftInstantClutch, true);
+      assert.equal(physics.getGear(), 3);
+
+      // Test realistic 1st -> 2nd (~90 km/h) -> 3rd upshift climbs continuously (no 75 km/h wall)
+      const autoSteer = (s: ReturnType<typeof physics.getSnapshot>): number => {
+        const prox = track.sampleProximity(s.position.x, s.position.z);
+        const headingRight = Math.sin(s.yaw) * prox.right.x + Math.cos(s.yaw) * prox.right.z;
+        return Math.max(-1, Math.min(1, -headingRight * 2.2 - prox.lateralOffset * 0.12));
+      };
+      physics.restartRace();
+      let runSnap = physics.getSnapshot();
+      for (let i = 0; i < 600 && runSnap.speedKmh < 53; i++) {
+        runSnap = physics.step(1 / 60, {
+          steer: autoSteer(runSnap),
+          gas: 1,
+          brake: 0,
+          clutch: 0,
+        });
+      }
+      assert.equal(physics.shiftGear(1, 1), true);
+      assert.equal(physics.getGear(), 2);
+      for (let i = 0; i < 600 && runSnap.speedKmh < 90; i++) {
+        runSnap = physics.step(1 / 60, {
+          steer: autoSteer(runSnap),
+          gas: 1,
+          brake: 0,
+          clutch: 0,
+        });
+      }
+      assert.ok(runSnap.speedKmh >= 89, `Expected to reach ~90 km/h in 2nd, got ${runSnap.speedKmh.toFixed(1)}`);
+      assert.equal(physics.shiftGear(1, 1), true);
+      assert.equal(physics.getGear(), 3);
+      // Settle for 0.5s (30 steps) in 3rd gear
+      for (let i = 0; i < 30; i++) {
+        runSnap = physics.step(1 / 60, {
+          steer: autoSteer(runSnap),
+          gas: 1,
+          brake: 0,
+          clutch: 0,
+        });
+      }
+      const afterSettle = runSnap;
+      // Hold full throttle for another 1.5s (90 steps) to complete 2.0s in 3rd gear
+      for (let i = 0; i < 90; i++) {
+        runSnap = physics.step(1 / 60, {
+          steer: autoSteer(runSnap),
+          gas: 1,
+          brake: 0,
+          clutch: 0,
+        });
+      }
+      assert.equal(runSnap.offTrack, false, 'Expected auto-steered car to stay on asphalt');
+      assert.ok(
+        runSnap.speedKmh > 115 && runSnap.speedKmh > afterSettle.speedKmh && runSnap.rpm > afterSettle.rpm,
+        `Expected 3rd gear to accelerate past 115 km/h with rising RPM (settle: ${afterSettle.speedKmh.toFixed(1)} km/h / ${Math.round(afterSettle.rpm)} rpm -> end: ${runSnap.speedKmh.toFixed(1)} km/h / ${Math.round(runSnap.rpm)} rpm)`
+      );
+
+      console.log(
+        `[PASS] Rapier 3D RacePhysicsWorld (1st => ${snap.speedKmh.toFixed(1)} km/h; 2nd->3rd: ${afterSettle.speedKmh.toFixed(1)} => ${runSnap.speedKmh.toFixed(1)} km/h, ${Math.round(afterSettle.rpm)} => ${Math.round(runSnap.rpm)} RPM)`
+      );
+    } finally {
+      physics.dispose();
+    }
 
     console.log('\nAll signaling verification checks passed.');
   } finally {

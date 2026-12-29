@@ -85,7 +85,11 @@ function HoldButton({ label, title, onStart, onEnd, className }: HoldButtonProps
   );
 }
 
-export function HostView() {
+interface HostViewProps {
+  onNavigate?: (path: string) => void;
+}
+
+export function HostView({ onNavigate }: HostViewProps = {}) {
   const viewportRef = useRef<ThreeViewportHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const packetCountRef = useRef(0);
@@ -169,7 +173,7 @@ export function HostView() {
     const protocol = window.location.protocol === 'http:' ? 'http:' : 'https:';
     const cleanHost = hostAddress.trim() || window.location.hostname;
     const portSuffix = window.location.port ? `:${window.location.port}` : '';
-    return `${protocol}//${cleanHost}${portSuffix}/?role=navigator&room=${roomId}`;
+    return `${protocol}//${cleanHost}${portSuffix}/simulation?role=navigator&room=${roomId}`;
   }, [hostAddress, roomId]);
 
   useEffect(() => {
@@ -460,6 +464,16 @@ export function HostView() {
       <header className="hud-topbar">
         <div className="brand-block">
           <div className="brand-title-row">
+            {onNavigate && (
+              <button
+                type="button"
+                className="host-menu-btn"
+                onClick={() => onNavigate('/')}
+                title="Back to experience menu"
+              >
+                ← Menu
+              </button>
+            )}
             <span
               className={`host-status-dot ${
                 rtcConnected ? 'ok' : rtcStatus.signalingState === 'connected' ? 'warn' : 'idle'
@@ -612,7 +626,7 @@ export function HostView() {
               )}
               <a
                 className="ui-btn link-btn"
-                href={`/?role=navigator&room=${roomId}`}
+                href={`/simulation?role=navigator&room=${roomId}`}
                 target="_blank"
                 rel="noreferrer"
               >

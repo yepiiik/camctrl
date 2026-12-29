@@ -4,6 +4,8 @@ import type {
   HostCameraPacket,
   PeerRole,
   PosePacket,
+  RaceInputPacket,
+  RaceTelemetryPacket,
   ServerSignalMessage,
 } from '../shared/protocol.ts';
 
@@ -28,6 +30,8 @@ export interface PeerSessionCallbacks {
   onPose?: (packet: PosePacket) => void;
   onHostCamera?: (packet: HostCameraPacket) => void;
   onControl?: (packet: ControlPacket) => void;
+  onRaceInput?: (packet: RaceInputPacket) => void;
+  onRaceTelemetry?: (packet: RaceTelemetryPacket) => void;
 }
 
 function buildIceServers(): RTCIceServer[] {
@@ -132,6 +136,64 @@ export class PeerSession {
       try {
         this.sendSignal({
           type: 'relay-host-camera',
+          roomId: this.roomId,
+          packet,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  public sendRaceInput(packet: RaceInputPacket): boolean {
+    if (this.poseChannel && this.poseChannel.readyState === 'open') {
+      try {
+        this.poseChannel.send(JSON.stringify(packet));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (
+      this.status.peerInRoom &&
+      this.ws &&
+      this.ws.readyState === WebSocket.OPEN &&
+      this.ws.bufferedAmount < 65536
+    ) {
+      try {
+        this.sendSignal({
+          type: 'relay-race-input',
+          roomId: this.roomId,
+          packet,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  public sendRaceTelemetry(packet: RaceTelemetryPacket): boolean {
+    if (this.poseChannel && this.poseChannel.readyState === 'open') {
+      try {
+        this.poseChannel.send(JSON.stringify(packet));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (
+      this.status.peerInRoom &&
+      this.ws &&
+      this.ws.readyState === WebSocket.OPEN &&
+      this.ws.bufferedAmount < 65536
+    ) {
+      try {
+        this.sendSignal({
+          type: 'relay-race-telemetry',
           roomId: this.roomId,
           packet,
         });
@@ -321,6 +383,18 @@ export class PeerSession {
         }
         break;
       }
+      case 'relay-race-input': {
+        if (!this.status.poseChannelOpen) {
+          this.callbacks.onRaceInput?.(msg.packet);
+        }
+        break;
+      }
+      case 'relay-race-telemetry': {
+        if (!this.status.poseChannelOpen) {
+          this.callbacks.onRaceTelemetry?.(msg.packet);
+        }
+        break;
+      }
       case 'relay-control': {
         this.callbacks.onControl?.(msg.packet);
         break;
@@ -391,12 +465,20 @@ export class PeerSession {
       };
       channel.onmessage = (event) => {
         try {
-          const packet = JSON.parse(String(event.data)) as PosePacket | HostCameraPacket;
+          const packet = JSON.parse(String(event.data)) as
+            | PosePacket
+            | HostCameraPacket
+            | RaceInputPacket
+            | RaceTelemetryPacket;
           if (!packet) return;
           if (packet.type === 'pose') {
             this.callbacks.onPose?.(packet);
           } else if (packet.type === 'host-camera') {
             this.callbacks.onHostCamera?.(packet);
+          } else if (packet.type === 'race-input') {
+            this.callbacks.onRaceInput?.(packet);
+          } else if (packet.type === 'race-telemetry') {
+            this.callbacks.onRaceTelemetry?.(packet);
           }
         } catch {
           // ignore malformed pose/camera frame

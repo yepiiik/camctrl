@@ -256,6 +256,14 @@ export function attachSignalingServer(httpServer: SupportedServer): WebSocketSer
         if (other.ws.readyState === WebSocket.OPEN && other.ws.bufferedAmount < 65536) {
           sendJson(other.ws, { type: 'relay-host-camera', packet: msg.packet });
         }
+      } else if (msg.type === 'relay-race-input') {
+        if (other.ws.readyState === WebSocket.OPEN && other.ws.bufferedAmount < 65536) {
+          sendJson(other.ws, { type: 'relay-race-input', packet: msg.packet });
+        }
+      } else if (msg.type === 'relay-race-telemetry') {
+        if (other.ws.readyState === WebSocket.OPEN && other.ws.bufferedAmount < 65536) {
+          sendJson(other.ws, { type: 'relay-race-telemetry', packet: msg.packet });
+        }
       } else if (msg.type === 'relay-control') {
         sendJson(other.ws, { type: 'relay-control', packet: msg.packet });
       }

@@ -20,7 +20,9 @@ export type ClientSignalMessage =
   | { type: 'webrtc-ice'; roomId: string; candidate: RTCIceCandidateInit }
   | { type: 'relay-pose'; roomId: string; packet: PosePacket }
   | { type: 'relay-host-camera'; roomId: string; packet: HostCameraPacket }
-  | { type: 'relay-control'; roomId: string; packet: ControlPacket };
+  | { type: 'relay-control'; roomId: string; packet: ControlPacket }
+  | { type: 'relay-race-input'; roomId: string; packet: RaceInputPacket }
+  | { type: 'relay-race-telemetry'; roomId: string; packet: RaceTelemetryPacket };
 
 export type ServerSignalMessage =
   | { type: 'room-joined'; roomId: string; role: PeerRole; peerConnected: boolean }
@@ -32,6 +34,8 @@ export type ServerSignalMessage =
   | { type: 'relay-pose'; packet: PosePacket }
   | { type: 'relay-host-camera'; packet: HostCameraPacket }
   | { type: 'relay-control'; packet: ControlPacket }
+  | { type: 'relay-race-input'; packet: RaceInputPacket }
+  | { type: 'relay-race-telemetry'; packet: RaceTelemetryPacket }
   | { type: 'error'; message: string };
 
 export type TrackingMode =
@@ -174,5 +178,39 @@ export type ControlPacket =
       sceneName: string;
     }
   | { type: 'recenter' }
+  | { type: 'race-shift'; delta: 1 | -1; clutch?: number }
+  | { type: 'race-reset-car' }
   | { type: 'ping'; ts: number }
   | { type: 'pong'; ts: number };
+
+export interface RaceInputPacket {
+  type: 'race-input';
+  seq: number;
+  ts: number;
+  gyroActive: boolean;
+  /** Normalized steering input: -1 (full left) to +1 (full right) */
+  steer: number;
+  /** Driver head-look yaw offset in radians (positive = look left) */
+  headYaw: number;
+  /** Driver head-look pitch offset in radians (positive = look up) */
+  headPitch: number;
+  /** Normalized pedal positions: 0 to 1 */
+  gas: number;
+  brake: number;
+  clutch: number;
+}
+
+export interface RaceTelemetryPacket {
+  type: 'race-telemetry';
+  ts: number;
+  speedKmh: number;
+  rpm: number;
+  gear: number;
+  clutch: number;
+  grinding: boolean;
+  offTrack: boolean;
+  lap: number;
+  totalLaps: number;
+  lapTimeMs: number;
+  bestLapMs: number | null;
+}
